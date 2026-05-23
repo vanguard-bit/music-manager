@@ -41,12 +41,9 @@ def build_spotdl_command(action, artist_name, query, credentials, cookies_path=N
     
     cmd = [spotdl_bin]
     
+    # 1. Add options (must come BEFORE the subcommand)
     if action == "search":
-        cmd.extend(["save", "--save-file", sync_file, query])
-    elif action == "download":
-        cmd.extend(["download", sync_file])
-    elif action == "sync":
-        cmd.extend(["sync", sync_file])
+        cmd.extend(["--save-file", sync_file])
     
     # Inject custom Spotify API Client Credentials
     if credentials.get("client_id") and credentials.get("client_secret"):
@@ -62,7 +59,16 @@ def build_spotdl_command(action, artist_name, query, credentials, cookies_path=N
     if cookies_path and os.path.exists(cookies_path):
         cmd.extend(["--yt-dlp-args", f"--cookies {cookies_path}"])
         
+    # 2. Add the subcommand and query at the very end
+    if action == "search":
+        cmd.extend(["save", query])
+    elif action == "download":
+        cmd.extend(["download", sync_file])
+    elif action == "sync":
+        cmd.extend(["sync", sync_file])
+        
     return cmd
+
 
 
 def run_spotdl_process(cmd):

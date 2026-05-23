@@ -33,12 +33,12 @@ def test_build_spotdl_command(tmp_path):
         cookies_path=str(cookies_file)
     )
     assert cmd_search[0] == "./env/bin/spotdl"
-    assert cmd_search[1] == "save"
     assert "--save-file" in cmd_search
     assert "songs/Taylor Swift/Taylor Swift.spotdl" in cmd_search
-    assert "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O" in cmd_search
     assert "--client-id" in cmd_search
     assert "my_id" in cmd_search
+    assert cmd_search[-2] == "save"
+    assert cmd_search[-1] == "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O"
     
     # Test download command
     cmd_download = build_spotdl_command(
@@ -48,10 +48,13 @@ def test_build_spotdl_command(tmp_path):
         credentials=credentials,
         cookies_path=str(cookies_file)
     )
-    assert cmd_download[1] == "download"
-    assert "songs/Taylor Swift/Taylor Swift.spotdl" in cmd_download
+    assert "--output" in cmd_download
+    assert "songs/Taylor Swift/{title} - {artists} ({album}).{output-ext}" in cmd_download
     assert "--yt-dlp-args" in cmd_download
     assert f"--cookies {str(cookies_file)}" in cmd_download
+    assert cmd_download[-2] == "download"
+    assert cmd_download[-1] == "songs/Taylor Swift/Taylor Swift.spotdl"
+
 
 
 from unittest.mock import MagicMock, patch, mock_open
