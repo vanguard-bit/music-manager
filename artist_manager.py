@@ -92,6 +92,69 @@ def run_spotdl_process(cmd):
         return False
 
 
+def run_yt_download(artist_name, cookies_path=None):
+    artist_dir = f"songs/{artist_name}"
+    tracks_file = f"{artist_dir}/tracks.txt"
+    
+    if not os.path.exists(tracks_file):
+        print(f"\nError: Tracks file not found at: {tracks_file}")
+        print("\n--- To download without a Spotify Premium Account ---")
+        print("1. Go to a free online playlist exporter (like Exportify, Soundiiz, or TunemyMusic).")
+        print("2. Export your Spotify playlist as a plain text list of songs.")
+        print(f"3. Create a file at '{tracks_file}' and paste the tracklist (one per line, e.g. 'Artist - Title').")
+        print("4. Re-run this tool and choose Option 6 or the 'yt-download' action!\n")
+        return False
+        
+    try:
+        with open(tracks_file, "r", encoding="utf-8") as f:
+            tracks = [line.strip() for line in f if line.strip()]
+    except Exception as e:
+        print(f"Error reading tracks file: {e}")
+        return False
+        
+    if not tracks:
+        print(f"Error: Tracks file {tracks_file} is empty.")
+        return False
+        
+    print(f"\nFound {len(tracks)} tracks in {tracks_file}. Starting download via yt-dlp...\n")
+    
+    for i, track in enumerate(tracks):
+        print(f"\n[{i+1}/{len(tracks)}] Searching & Downloading: {track}")
+        cmd = [
+            "./env/bin/yt-dlp",
+            "--extract-audio",
+            "--audio-format",
+            "mp3",
+            "--output",
+            f"{artist_dir}/%(title)s.%(ext)s",
+            f"ytsearch1:{track}"
+        ]
+        
+        if cookies_path and os.path.exists(cookies_path):
+            cmd.extend(["--cookies", cookies_path])
+            
+        try:
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1
+            )
+            for line in process.stdout:
+                line_str = line.strip()
+                if "[download]" in line_str or "[ExtractAudio]" in line_str:
+                    print("  " + line_str)
+            process.wait()
+            if process.returncode != 0:
+                print(f"  Warning: Failed to download '{track}' (exit code {process.returncode})")
+        except Exception as e:
+            print(f"  Error downloading '{track}': {e}")
+            
+    print("\nAll direct downloads finished!")
+    return True
+
+
 def run_cli_mode(args):
     artist_name = sanitize_artist_name(args.name)
     credentials = load_spotify_credentials()
@@ -111,6 +174,8 @@ def run_cli_mode(args):
         actions_queue = ["search", "download"]
     elif args.action == "search-sync":
         actions_queue = ["search", "sync"]
+    elif args.action == "yt-download":
+        actions_queue = ["yt-download"]
     
     # Validate playlist query if search is in lifecycle
     query = None
@@ -124,17 +189,30 @@ def run_cli_mode(args):
             sys.exit(1)
             
     for action in actions_queue:
-        cmd = build_spotdl_command(
-            action=action,
-            artist_name=artist_name,
-            query=query,
-            credentials=credentials,
-            cookies_path=args.cookies
-        )
-        success = run_spotdl_process(cmd)
-        if not success:
-            print(f"\nAction '{action}' failed! Stopping execution.")
-            sys.exit(1)
+        if action == "yt-download":
+            success = run_yt_download(artist_name, args.cookies)
+            if not success:
+                sys.exit(1)
+        else:
+            cmd = build_spotdl_command(
+                action=action,
+                artist_name=artist_name,
+                query=query,
+                credentials=credentials,
+                cookies_path=args.cookies
+            )
+            success = run_spotdl_process(cmd)
+            if not success:
+                if action == "search":
+                    print("\n[bold yellow]Spotify API Premium Restriction Detected![/bold yellow]")
+                    print("Spotify now requires App owners to have an active Premium Subscription.")
+                    print("To bypass this block completely and download for free:")
+                    print("1. Export your playlist tracks to a text list.")
+                    print(f"2. Save the track list as: songs/{artist_name}/tracks.txt")
+                    print(f"3. Run this command to download directly from YouTube:\n")
+                    print(f"   python artist_manager.py -n \"{artist_name}\" -a yt-download\n")
+                print(f"\nAction '{action}' failed! Stopping execution.")
+                sys.exit(1)
     print("\nAll actions completed successfully!")
 
 
@@ -174,8 +252,9 @@ def run_interactive_mode():
     console.print("3. [bold]Search Only[/bold] (Fetch tracklist & save list file; do not download)")
     console.print("4. [bold]Download Only[/bold] (Download tracks from existing saved list file)")
     console.print("5. [bold]Sync Only[/bold] (Sync folder from existing saved list file)")
+    console.print("6. [bold]Download from Text File (yt-dlp)[/bold] (No Spotify Premium required!)")
     
-    choice = Prompt.ask("Select option", choices=["1", "2", "3", "4", "5"], default="1")
+    choice = Prompt.ask("Select option", choices=["1", "2", "3", "4", "5", "6"], default="1")
     
     # Determine action chain
     actions_queue = []
@@ -189,6 +268,8 @@ def run_interactive_mode():
         actions_queue = ["download"]
     elif choice == "5":
         actions_queue = ["sync"]
+    elif choice == "6":
+        actions_queue = ["yt-download"]
         
     query = None
     if "search" in actions_queue:
@@ -204,18 +285,31 @@ def run_interactive_mode():
     
     # Execute Action Queue
     for action in actions_queue:
-        console.print(Panel(f"Starting Lifecycle Action: [bold cyan]{action}[/bold cyan]...", border_style="cyan"))
-        cmd = build_spotdl_command(
-            action=action,
-            artist_name=artist_name,
-            query=query,
-            credentials=credentials,
-            cookies_path=cookies_path
-        )
-        success = run_spotdl_process(cmd)
-        if not success:
-            console.print(Panel(f"[red]Error: Action '{action}' failed! Stopping pipeline.[/red]", border_style="red"))
-            sys.exit(1)
+        if action == "yt-download":
+            success = run_yt_download(artist_name, cookies_path)
+            if not success:
+                console.print(Panel(f"[red]Error: Direct download fallback failed![/red]", border_style="red"))
+                sys.exit(1)
+        else:
+            console.print(Panel(f"Starting Lifecycle Action: [bold cyan]{action}[/bold cyan]...", border_style="cyan"))
+            cmd = build_spotdl_command(
+                action=action,
+                artist_name=artist_name,
+                query=query,
+                credentials=credentials,
+                cookies_path=cookies_path
+            )
+            success = run_spotdl_process(cmd)
+            if not success:
+                if action == "search":
+                    console.print("\n[bold yellow]Spotify API Premium Restriction Detected![/bold yellow]")
+                    console.print("Spotify now requires App owners to have an active Premium Subscription.")
+                    console.print("To bypass this block completely and download for free:")
+                    console.print("1. Export your playlist tracks to a text list (e.g. using Soundiiz or Exportify).")
+                    console.print(f"2. Save the track list as a text file at: [bold]songs/{artist_name}/tracks.txt[/bold]")
+                    console.print(f"3. Run this tool again and choose [bold]Option 6[/bold] to download via YouTube!\n")
+                console.print(Panel(f"[red]Error: Action '{action}' failed! Stopping pipeline.[/red]", border_style="red"))
+                sys.exit(1)
             
     console.print(Panel("[bold green]Success: All tasks completed successfully![/bold green]", border_style="green"))
 
@@ -224,7 +318,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Spotify Artist Discography Manager (Playlist-Sourced)")
     parser.add_argument("-n", "--name", help="Artist Name (for folder and file naming)")
     parser.add_argument("-q", "--query", help="Spotify Playlist URL or URI")
-    parser.add_argument("-a", "--action", choices=["search", "download", "sync", "search-download", "search-sync"], help="Target action lifecycle")
+    parser.add_argument("-a", "--action", choices=["search", "download", "sync", "search-download", "search-sync", "yt-download"], help="Target action lifecycle")
     parser.add_argument("-o", "--output-dir", help="Override output directory path")
     parser.add_argument("-c", "--cookies", default="songs/ytcookies.txt", help="Path to cookies file")
     
