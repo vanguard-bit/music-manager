@@ -33,7 +33,7 @@ def validate_playlist_query(query):
         return query
     return None
 
-def build_spotdl_command(action, artist_name, query, credentials, cookies_path=None):
+def build_spotdl_command(action, artist_name, query, credentials, cookies_path=None, audio_format="m4a"):
     # Path to spotdl binary in venv
     spotdl_bin = "./env/bin/spotdl"
     
@@ -46,6 +46,9 @@ def build_spotdl_command(action, artist_name, query, credentials, cookies_path=N
     # 1. Add options (must come BEFORE the subcommand)
     if action == "search":
         cmd.extend(["--save-file", sync_file])
+        
+    # Inject target audio format
+    cmd.extend(["--format", audio_format])
     
     # Inject custom Spotify API Client Credentials
     if credentials.get("client_id") and credentials.get("client_secret"):
@@ -137,7 +140,7 @@ def extract_tracks_from_csv(csv_path):
     return tracks
 
 
-def run_yt_download(artist_name, cookies_path=None):
+def run_yt_download(artist_name, cookies_path=None, audio_format="m4a"):
     artist_dir = f"songs/{artist_name}"
     
     # 1. Search for any CSV files first (e.g. Exportify exports)
@@ -187,7 +190,7 @@ def run_yt_download(artist_name, cookies_path=None):
             "ejs:github",
             "--extract-audio",
             "--audio-format",
-            "mp3",
+            audio_format,
             "--output",
             f"{artist_dir}/%(title)s.%(ext)s",
             f"ytsearch1:{track}"
@@ -253,7 +256,7 @@ def run_cli_mode(args):
             
     for action in actions_queue:
         if action == "yt-download":
-            success = run_yt_download(artist_name, args.cookies)
+            success = run_yt_download(artist_name, args.cookies, args.format)
             if not success:
                 sys.exit(1)
         else:
@@ -262,7 +265,8 @@ def run_cli_mode(args):
                 artist_name=artist_name,
                 query=query,
                 credentials=credentials,
-                cookies_path=args.cookies
+                cookies_path=args.cookies,
+                audio_format=args.format
             )
             success = run_spotdl_process(cmd)
             if not success:
@@ -346,10 +350,14 @@ def run_interactive_mode():
     # Path to cookies
     cookies_path = "songs/ytcookies.txt" if os.path.exists("songs/ytcookies.txt") else None
     
+    # Prompt for audio format
+    console.print("\n[bold cyan]Select Audio Format:[/bold cyan] (Direct m4a is faster and lossless for YouTube)")
+    audio_format = Prompt.ask("Select format", choices=["m4a", "mp3", "flac", "wav"], default="m4a")
+    
     # Execute Action Queue
     for action in actions_queue:
         if action == "yt-download":
-            success = run_yt_download(artist_name, cookies_path)
+            success = run_yt_download(artist_name, cookies_path, audio_format)
             if not success:
                 console.print(Panel(f"[red]Error: Direct download fallback failed![/red]", border_style="red"))
                 sys.exit(1)
@@ -360,7 +368,8 @@ def run_interactive_mode():
                 artist_name=artist_name,
                 query=query,
                 credentials=credentials,
-                cookies_path=cookies_path
+                cookies_path=cookies_path,
+                audio_format=audio_format
             )
             success = run_spotdl_process(cmd)
             if not success:
@@ -382,6 +391,7 @@ if __name__ == "__main__":
     parser.add_argument("-n", "--name", help="Artist Name (for folder and file naming)")
     parser.add_argument("-q", "--query", help="Spotify Playlist URL or URI")
     parser.add_argument("-a", "--action", choices=["search", "download", "sync", "search-download", "search-sync", "yt-download"], help="Target action lifecycle")
+    parser.add_argument("-f", "--format", choices=["m4a", "mp3", "flac", "wav"], default="m4a", help="Audio download format (m4a, mp3, flac, wav)")
     parser.add_argument("-o", "--output-dir", help="Override output directory path")
     parser.add_argument("-c", "--cookies", default="songs/ytcookies.txt", help="Path to cookies file")
     

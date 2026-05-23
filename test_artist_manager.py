@@ -118,7 +118,8 @@ def test_run_interactive_mode():
         # 1. Enter the Artist Name: "Taylor Swift"
         # 2. Select option: "1" (Search & Download)
         # 3. Enter Spotify Playlist URL/URI: "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O"
-        mock_prompt_ask.side_effect = ["Taylor Swift", "1", "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O"]
+        # 4. Select audio format: "m4a"
+        mock_prompt_ask.side_effect = ["Taylor Swift", "1", "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O", "m4a"]
         
         mock_build.return_value = ["cmd"]
         mock_run.return_value = True
@@ -148,12 +149,14 @@ def test_run_interactive_mode_missing_credentials():
         # 3. Enter the Artist Name: "Taylor Swift"
         # 4. Select option: "1" (Search & Download)
         # 5. Enter Spotify Playlist URL/URI: "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O"
+        # 6. Select audio format: "m4a"
         mock_prompt_ask.side_effect = [
             "new_id",
             "new_secret",
             "Taylor Swift",
             "1",
-            "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O"
+            "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O",
+            "m4a"
         ]
         
         mock_build.return_value = ["cmd"]
