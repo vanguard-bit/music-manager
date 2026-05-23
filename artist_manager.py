@@ -3,6 +3,8 @@ import re
 import subprocess
 import sys
 import argparse
+import csv
+import glob
 from dotenv import load_dotenv
 from rich.console import Console
 from rich.panel import Panel
@@ -92,31 +94,88 @@ def run_spotdl_process(cmd):
         return False
 
 
+def extract_tracks_from_csv(csv_path):
+    tracks = []
+    try:
+        with open(csv_path, "r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            headers = reader.fieldnames
+            if not headers:
+                return []
+                
+            # Find closest matching keys for Track Name and Artist Name
+            track_key = None
+            artist_key = None
+            
+            for h in headers:
+                h_lower = h.lower()
+                if "track name" in h_lower or h_lower == "title" or h_lower == "track":
+                    track_key = h
+                elif "artist name" in h_lower or h_lower == "artist" or "artist(s)" in h_lower:
+                    artist_key = h
+            
+            if track_key and artist_key:
+                for row in reader:
+                    track_name = row.get(track_key)
+                    artist_name = row.get(artist_key)
+                    if track_name and artist_name:
+                        # Clean double quotes or spaces
+                        track_name = track_name.strip()
+                        artist_name = artist_name.strip()
+                        tracks.append(f"{artist_name} - {track_name}")
+            else:
+                # Fallback to positional parsing if headers do not match
+                # Column 1 (index 1) is usually Track Name, Column 3 (index 3) is Artist Name in Exportify
+                f.seek(0)
+                next(f) # Skip header
+                fallback_reader = csv.reader(f)
+                for row in fallback_reader:
+                    if len(row) > 3:
+                        tracks.append(f"{row[3].strip()} - {row[1].strip()}")
+    except Exception as e:
+        print(f"Error parsing CSV file {csv_path}: {e}")
+    return tracks
+
+
 def run_yt_download(artist_name, cookies_path=None):
     artist_dir = f"songs/{artist_name}"
-    tracks_file = f"{artist_dir}/tracks.txt"
     
-    if not os.path.exists(tracks_file):
-        print(f"\nError: Tracks file not found at: {tracks_file}")
+    # 1. Search for any CSV files first (e.g. Exportify exports)
+    csv_files = glob.glob(f"{artist_dir}/*.csv")
+    tracks = []
+    source_file = None
+    
+    if csv_files:
+        source_file = csv_files[0]
+        print(f"\n[bold green]Found CSV tracklist file:[/bold green] {source_file}")
+        tracks = extract_tracks_from_csv(source_file)
+    else:
+        # Fallback to txt file
+        tracks_file = f"{artist_dir}/tracks.txt"
+        if os.path.exists(tracks_file):
+            source_file = tracks_file
+            print(f"\n[bold green]Found text tracklist file:[/bold green] {source_file}")
+            try:
+                with open(tracks_file, "r", encoding="utf-8") as f:
+                    tracks = [line.strip() for line in f if line.strip()]
+            except Exception as e:
+                print(f"Error reading tracks file: {e}")
+                return False
+                
+    if not source_file:
+        print(f"\nError: No tracklist file found in: {artist_dir}")
         print("\n--- To download without a Spotify Premium Account ---")
         print("1. Go to a free online playlist exporter (like Exportify, Soundiiz, or TunemyMusic).")
-        print("2. Export your Spotify playlist as a plain text list of songs.")
-        print(f"3. Create a file at '{tracks_file}' and paste the tracklist (one per line, e.g. 'Artist - Title').")
+        print("2. Export your Spotify playlist as a CSV or Text tracklist file.")
+        print(f"3. Place that file inside your artist folder: '{artist_dir}/'")
         print("4. Re-run this tool and choose Option 6 or the 'yt-download' action!\n")
         return False
         
-    try:
-        with open(tracks_file, "r", encoding="utf-8") as f:
-            tracks = [line.strip() for line in f if line.strip()]
-    except Exception as e:
-        print(f"Error reading tracks file: {e}")
-        return False
-        
     if not tracks:
-        print(f"Error: Tracks file {tracks_file} is empty.")
+        print(f"Error: No tracks could be extracted from {source_file}.")
         return False
         
-    print(f"\nFound {len(tracks)} tracks in {tracks_file}. Starting download via yt-dlp...\n")
+    print(f"\nSuccessfully parsed {len(tracks)} tracks from {os.path.basename(source_file)}. Starting download via yt-dlp...\n")
     
     for i, track in enumerate(tracks):
         print(f"\n[{i+1}/{len(tracks)}] Searching & Downloading: {track}")

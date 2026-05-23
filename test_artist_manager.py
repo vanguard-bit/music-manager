@@ -166,5 +166,23 @@ def test_run_interactive_mode_missing_credentials():
         mocked_file().write.assert_any_call("\nSPOTIFY_CLIENT_ID=new_id\nSPOTIFY_CLIENT_SECRET=new_secret\n")
 
 
+def test_extract_tracks_from_csv(tmp_path):
+    from artist_manager import extract_tracks_from_csv
+    
+    # 1. Create a dummy Exportify CSV
+    csv_file = tmp_path / "playlist.csv"
+    csv_file.write_text(
+        '"Track URI","Track Name","Artist URI(s)","Artist Name(s)","Album URI","Album Name"\n'
+        '"spotify:track:4k9H","Born To Die","spotify:art:00F","Lana Del Rey","spotify:alb:0D","Born To Die"\n'
+        '"spotify:track:3PvL","Video Games","spotify:art:00F","Lana Del Rey","spotify:alb:0D","Born To Die"\n'
+    )
+    
+    tracks = extract_tracks_from_csv(str(csv_file))
+    assert len(tracks) == 2
+    assert tracks[0] == "Lana Del Rey - Born To Die"
+    assert tracks[1] == "Lana Del Rey - Video Games"
+
+
+
 
 
