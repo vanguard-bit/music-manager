@@ -54,8 +54,8 @@ def test_build_spotdl_command(tmp_path):
     assert f"--cookies {str(cookies_file)}" in cmd_download
 
 
-from unittest.mock import MagicMock, patch
-from artist_manager import run_spotdl_process, run_cli_mode
+from unittest.mock import MagicMock, patch, mock_open
+from artist_manager import run_spotdl_process, run_cli_mode, run_interactive_mode
 
 def test_run_spotdl_process_success():
     with patch("subprocess.Popen") as mock_popen:
@@ -99,5 +99,69 @@ def test_run_cli_mode():
         mock_makedirs.assert_called_once_with("songs/Test Artist", exist_ok=True)
         mock_build.assert_called_once()
         mock_run.assert_called_once_with(["cmd"])
+
+
+def test_run_interactive_mode():
+    with patch("artist_manager.load_spotify_credentials") as mock_creds, \
+         patch("artist_manager.Prompt.ask") as mock_prompt_ask, \
+         patch("artist_manager.Confirm.ask") as mock_confirm_ask, \
+         patch("artist_manager.build_spotdl_command") as mock_build, \
+         patch("artist_manager.run_spotdl_process") as mock_run, \
+         patch("os.makedirs") as mock_makedirs:
+         
+        mock_creds.return_value = {"client_id": "id", "client_secret": "secret"}
+        
+        # Side effect for Prompt.ask:
+        # 1. Enter the Artist Name: "Taylor Swift"
+        # 2. Select option: "1" (Search & Download)
+        # 3. Enter Spotify Playlist URL/URI: "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O"
+        mock_prompt_ask.side_effect = ["Taylor Swift", "1", "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O"]
+        
+        mock_build.return_value = ["cmd"]
+        mock_run.return_value = True
+        
+        run_interactive_mode()
+        
+        mock_makedirs.assert_called_once_with("songs/Taylor Swift", exist_ok=True)
+        assert mock_build.call_count == 2
+        assert mock_run.call_count == 2
+
+
+def test_run_interactive_mode_missing_credentials():
+    with patch("artist_manager.load_spotify_credentials") as mock_creds, \
+         patch("artist_manager.Prompt.ask") as mock_prompt_ask, \
+         patch("artist_manager.Confirm.ask") as mock_confirm_ask, \
+         patch("artist_manager.build_spotdl_command") as mock_build, \
+         patch("artist_manager.run_spotdl_process") as mock_run, \
+         patch("os.makedirs") as mock_makedirs, \
+         patch("builtins.open", mock_open()) as mocked_file:
+         
+        mock_creds.return_value = {"client_id": None, "client_secret": None}
+        mock_confirm_ask.return_value = True
+        
+        # Side effect for Prompt.ask:
+        # 1. Enter Client ID: "new_id"
+        # 2. Enter Client Secret: "new_secret"
+        # 3. Enter the Artist Name: "Taylor Swift"
+        # 4. Select option: "1" (Search & Download)
+        # 5. Enter Spotify Playlist URL/URI: "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O"
+        mock_prompt_ask.side_effect = [
+            "new_id",
+            "new_secret",
+            "Taylor Swift",
+            "1",
+            "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O"
+        ]
+        
+        mock_build.return_value = ["cmd"]
+        mock_run.return_value = True
+        
+        run_interactive_mode()
+        
+        # Verify it tries to save credentials to .env
+        mocked_file.assert_called_once_with(".env", "a")
+        mocked_file().write.assert_any_call("\nSPOTIFY_CLIENT_ID=new_id\nSPOTIFY_CLIENT_SECRET=new_secret\n")
+
+
 
 

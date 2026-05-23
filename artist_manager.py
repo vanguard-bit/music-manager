@@ -4,6 +4,9 @@ import subprocess
 import sys
 import argparse
 from dotenv import load_dotenv
+from rich.console import Console
+from rich.panel import Panel
+from rich.prompt import Prompt, Confirm
 
 
 def load_spotify_credentials(env_path=".env"):
@@ -129,6 +132,88 @@ def run_cli_mode(args):
     print("\nAll actions completed successfully!")
 
 
+console = Console()
+
+
+def run_interactive_mode():
+    console.print(Panel.fit(
+        "[bold green]Spotify Artist Discography Manager[/bold green]\n"
+        "Powered by spotdl 4.4.0 and uv",
+        border_style="green"
+    ))
+    
+    # 1. Credentials Prompt if missing
+    credentials = load_spotify_credentials()
+    if not credentials.get("client_id") or not credentials.get("client_secret"):
+        console.print("[yellow]Warning: Spotify API Client credentials not configured in `.env`![/yellow]")
+        if Confirm.ask("Would you like to configure your Spotify credentials now to avoid rate limits?"):
+            client_id = Prompt.ask("Enter your Spotify Client ID")
+            client_secret = Prompt.ask("Enter your Spotify Client Secret")
+            # Save to .env
+            with open(".env", "a") as f:
+                f.write(f"\nSPOTIFY_CLIENT_ID={client_id}\nSPOTIFY_CLIENT_SECRET={client_secret}\n")
+            credentials = {"client_id": client_id, "client_secret": client_secret}
+            console.print("[green]Saved credentials to .env file.[/green]\n")
+    
+    # 2. Prompts
+    artist_raw = Prompt.ask("Enter the Artist Name")
+    artist_name = sanitize_artist_name(artist_raw)
+    
+    # Ensure artist directory exists
+    os.makedirs(f"songs/{artist_name}", exist_ok=True)
+    
+    console.print("\n[bold cyan]Select Action Lifecycle:[/bold cyan]")
+    console.print("1. [bold]Search & Download[/bold] (Fetch tracklist, then download all songs)")
+    console.print("2. [bold]Search & Sync[/bold] (Fetch tracklist, then sync folder - deletes old, downloads new)")
+    console.print("3. [bold]Search Only[/bold] (Fetch tracklist & save list file; do not download)")
+    console.print("4. [bold]Download Only[/bold] (Download tracks from existing saved list file)")
+    console.print("5. [bold]Sync Only[/bold] (Sync folder from existing saved list file)")
+    
+    choice = Prompt.ask("Select option", choices=["1", "2", "3", "4", "5"], default="1")
+    
+    # Determine action chain
+    actions_queue = []
+    if choice == "1":
+        actions_queue = ["search", "download"]
+    elif choice == "2":
+        actions_queue = ["search", "sync"]
+    elif choice == "3":
+        actions_queue = ["search"]
+    elif choice == "4":
+        actions_queue = ["download"]
+    elif choice == "5":
+        actions_queue = ["sync"]
+        
+    query = None
+    if "search" in actions_queue:
+        playlist_raw = Prompt.ask("Enter Spotify Playlist URL/URI")
+        query = validate_playlist_query(playlist_raw)
+        while not query:
+            console.print("[red]Invalid Spotify Playlist URL/URI format. Try again.[/red]")
+            playlist_raw = Prompt.ask("Enter Spotify Playlist URL/URI")
+            query = validate_playlist_query(playlist_raw)
+            
+    # Path to cookies
+    cookies_path = "songs/ytcookies.txt" if os.path.exists("songs/ytcookies.txt") else None
+    
+    # Execute Action Queue
+    for action in actions_queue:
+        console.print(Panel(f"Starting Lifecycle Action: [bold cyan]{action}[/bold cyan]...", border_style="cyan"))
+        cmd = build_spotdl_command(
+            action=action,
+            artist_name=artist_name,
+            query=query,
+            credentials=credentials,
+            cookies_path=cookies_path
+        )
+        success = run_spotdl_process(cmd)
+        if not success:
+            console.print(Panel(f"[red]Error: Action '{action}' failed! Stopping pipeline.[/red]", border_style="red"))
+            sys.exit(1)
+            
+    console.print(Panel("[bold green]Success: All tasks completed successfully![/bold green]", border_style="green"))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Spotify Artist Discography Manager (Playlist-Sourced)")
     parser.add_argument("-n", "--name", help="Artist Name (for folder and file naming)")
@@ -139,14 +224,9 @@ if __name__ == "__main__":
     
     args = parser.parse_args()
     
-    # If no arguments are passed, fallback to TUI (which is not yet implemented, or raise error)
+    # If no arguments are passed, fallback to TUI
     if len(sys.argv) == 1:
-        # Fallback to interactive mode if available, otherwise show error
-        try:
-            from artist_manager import run_interactive_mode
-            run_interactive_mode()
-        except ImportError:
-            parser.error("Artist Name (-n/--name) is required in CLI mode.")
+        run_interactive_mode()
     else:
         if not args.name:
             parser.error("Artist Name (-n/--name) is required in CLI mode.")
