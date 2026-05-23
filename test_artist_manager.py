@@ -53,3 +53,51 @@ def test_build_spotdl_command(tmp_path):
     assert "--yt-dlp-args" in cmd_download
     assert f"--cookies {str(cookies_file)}" in cmd_download
 
+
+from unittest.mock import MagicMock, patch
+from artist_manager import run_spotdl_process, run_cli_mode
+
+def test_run_spotdl_process_success():
+    with patch("subprocess.Popen") as mock_popen:
+        mock_proc = MagicMock()
+        mock_proc.stdout = ["line 1\n", "line 2\n"]
+        mock_proc.returncode = 0
+        mock_popen.return_value = mock_proc
+        
+        success = run_spotdl_process(["some", "cmd"])
+        assert success is True
+        mock_popen.assert_called_once()
+
+def test_run_spotdl_process_failure():
+    with patch("subprocess.Popen") as mock_popen:
+        mock_proc = MagicMock()
+        mock_proc.stdout = ["error line\n"]
+        mock_proc.returncode = 1
+        mock_popen.return_value = mock_proc
+        
+        success = run_spotdl_process(["some", "cmd"])
+        assert success is False
+
+def test_run_cli_mode():
+    args = MagicMock()
+    args.name = "Test Artist"
+    args.action = "search"
+    args.query = "https://open.spotify.com/playlist/37i9dQZF1DX5KpP2hz4w6O"
+    args.cookies = "songs/ytcookies.txt"
+    
+    with patch("artist_manager.load_spotify_credentials") as mock_creds, \
+         patch("artist_manager.build_spotdl_command") as mock_build, \
+         patch("artist_manager.run_spotdl_process") as mock_run, \
+         patch("os.makedirs") as mock_makedirs:
+         
+        mock_creds.return_value = {"client_id": "id", "client_secret": "secret"}
+        mock_build.return_value = ["cmd"]
+        mock_run.return_value = True
+        
+        run_cli_mode(args)
+        
+        mock_makedirs.assert_called_once_with("songs/Test Artist", exist_ok=True)
+        mock_build.assert_called_once()
+        mock_run.assert_called_once_with(["cmd"])
+
+
