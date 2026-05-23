@@ -181,6 +181,10 @@ def run_yt_download(artist_name, cookies_path=None):
         print(f"\n[{i+1}/{len(tracks)}] Searching & Downloading: {track}")
         cmd = [
             "./env/bin/yt-dlp",
+            "--js-runtimes",
+            "node",
+            "--remote-components",
+            "ejs:github",
             "--extract-audio",
             "--audio-format",
             "mp3",
