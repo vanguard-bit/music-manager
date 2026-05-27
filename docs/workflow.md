@@ -390,12 +390,15 @@ music-manager bootstrap "Lana Del Rey"
 music-manager sync "Lana Del Rey"
 ```
 
-**Lookup order:**
+**Advanced Alignment & Anti-Split Features:**
 
-1. Album-scoped iTunes search (match track on that album’s tracklist)
-2. Per-track iTunes search if album lookup fails
-3. Quality filters (wrong artist, karaoke/tribute releases rejected)
+To ensure perfect grouping in apps like Navidrome and Symphonium, the resolver automatically utilizes four robust alignment and grouping mechanisms:
 
-**Without `Album Name`:** Behavior matches older per-track-only lookup; everything still works.
-
-**Re-bootstrap from `tracks.txt`:** If you later bootstrap from a TXT-only tracklist, existing `album` values in the DB are preserved (`COALESCE` on upsert).
+1. **Album-Scoped Song-First Fallback**: 
+   Standard iTunes album searches often filter out or hide explicit releases (like *"Lust for Life"*). If the standard album-level search returns nothing, the metadata resolver automatically searches for the song directly, matches it to your expected album name via fuzzy checking, and looks up the exact collection ID. This guarantees that every track receives identical collection-level metadata (album name and release date).
+2. **Single/EP/Remix Release Filtering & Isolation**:
+   If you expect a full album (e.g. `album="Blue Banisters"`), but the iTunes search returns a pre-release single (e.g. `Blue Banisters - Single`), the resolver automatically detects and isolates the single/EP/remix release. It skips the single and forces a song-first lookup to find the actual full album release instead.
+3. **Featuring/Collaborator Suffix Stripping**:
+   If your tracklist query has different collaborator suffixes (e.g. `Lust For Life (with The Weeknd)` vs iTunes' `Lust for Life (feat. The Weeknd)`), the system automatically strips featuring/with phrases during matching. This enables perfect title matching and tag resolution.
+4. **Bootstrapping Path Collision Prevention & Self-Healing**:
+   To prevent multiple tracks in the database from mapping to the same physical file on disk (which previously caused tag-embedding collisions), the bootstrapper enforces a strict **1-to-1 track-to-file path constraint**. Any existing duplicate mappings are automatically self-healed, downgraded to `pending`, and downloaded to separate files on the next `sync` run.
