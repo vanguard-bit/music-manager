@@ -1,3 +1,4 @@
+# PYTHON_ARGCOMPLETE_OK
 """
 music_manager/cli.py
 ====================
@@ -293,10 +294,41 @@ def cmd_list(args):
 
 
 # ---------------------------------------------------------------------------
+# Autocompletion Completers
+# ---------------------------------------------------------------------------
+
+def artist_completer(prefix, **kwargs):
+    """Custom completer that autocompletes artist names from disk and SQLite DB."""
+    from music_manager.config import MUSIC_DIR
+    from music_manager.database import get_db_connection
+    import os
+    artists = set()
+    
+    # 1. Scan from folders on disk
+    if os.path.exists(MUSIC_DIR):
+        for item in os.listdir(MUSIC_DIR):
+            if os.path.isdir(os.path.join(MUSIC_DIR, item)):
+                artists.add(item)
+                
+    # 2. Scan from database rows
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT name FROM artists")
+            for row in cursor.fetchall():
+                artists.add(row["name"])
+    except Exception:
+        pass
+        
+    return [a for a in artists if a.lower().startswith(prefix.lower())]
+
+
+# ---------------------------------------------------------------------------
 # Parser construction
 # ---------------------------------------------------------------------------
 
 def build_parser():
+    import argcomplete
     parser = argparse.ArgumentParser(
         prog="music-manager",
         description="Music Manager — download, sync, and manage your music library.",
@@ -306,13 +338,13 @@ def build_parser():
 
     # sync
     p_sync = subparsers.add_parser("sync", help="Download/sync all pending tracks for an artist.")
-    p_sync.add_argument("artist", help="Artist name (must match folder name in MUSIC_DIR).")
+    p_sync.add_argument("artist", help="Artist name (must match folder name in MUSIC_DIR).").completer = artist_completer
     p_sync.add_argument("--threads", type=int, default=3, metavar="N",
                         help="Number of concurrent download threads (default: 3).")
     p_sync.add_argument("--format", default="m4a", metavar="FMT",
-                        help="Output audio format (default: m4a).")
+                        help="Output audio format (default: m4a).").completer = argcomplete.completers.ChoicesCompleter(["m4a", "mp3", "opus", "ogg", "wav", "flac"])
     p_sync.add_argument("--cookies-from-browser", metavar="BROWSER",
-                        help="Pass browser name to use its cookies (e.g. chrome, firefox).")
+                        help="Pass browser name to use its cookies (e.g. chrome, firefox).").completer = argcomplete.completers.ChoicesCompleter(["chrome", "firefox", "brave", "edge", "opera", "vivaldi", "chromium"])
     p_sync.set_defaults(func=cmd_sync)
 
     # bootstrap
@@ -320,7 +352,7 @@ def build_parser():
         "bootstrap",
         help="Seed the database from tracklist without downloading.",
     )
-    p_boot.add_argument("artist", help="Artist name.")
+    p_boot.add_argument("artist", help="Artist name.").completer = artist_completer
     p_boot.add_argument(
         "--no-sync-delete",
         action="store_true",
@@ -330,7 +362,7 @@ def build_parser():
 
     # status
     p_status = subparsers.add_parser("status", help="Show track statuses for an artist.")
-    p_status.add_argument("artist", help="Artist name.")
+    p_status.add_argument("artist", help="Artist name.").completer = artist_completer
     p_status.add_argument("--show-failed", action="store_true",
                           help="Print details of all failed tracks.")
     p_status.set_defaults(func=cmd_status)
@@ -341,7 +373,7 @@ def build_parser():
 
     # remove
     p_remove = subparsers.add_parser("remove", help="Remove tracks from the database.")
-    p_remove.add_argument("artist", help="Artist name.")
+    p_remove.add_argument("artist", help="Artist name.").completer = artist_completer
     grp = p_remove.add_mutually_exclusive_group(required=True)
     grp.add_argument("--track", metavar="TITLE",
                      help="Remove tracks whose title/query contains TITLE (case-insensitive).")
@@ -355,6 +387,8 @@ def build_parser():
 
 
 def run_cli(argv=None):
+    import argcomplete
     parser = build_parser()
+    argcomplete.autocomplete(parser)
     args = parser.parse_args(argv)
     args.func(args)

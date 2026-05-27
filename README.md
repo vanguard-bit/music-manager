@@ -21,12 +21,22 @@ A local music library tool that downloads tracks from YouTube, embeds iTunes met
 ## Quick start
 
 ```bash
-# Install (editable, with dev tools)
-pip install -e ".[dev]"
+# Sync and install the workspace and dev/testing packages
+uv sync --all-extras
 
-# Or with uv
-uv pip install -e ".[dev]"
+# Or install via pip in editable mode
+pip install -e ".[dev]"
 ```
+
+### Enable Autocomplete (Bash & Zsh)
+
+This application supports rich terminal tab autocompletion (completes artist names from disk/database, audio format choices, browser names, and subcommands).
+
+1. Make sure you are inside your virtual environment, then add the autocompletion hook:
+   ```bash
+   eval "$(register-python-argcomplete music-manager)"
+   ```
+2. *(Optional)* Add the command above to your shell's startup script (e.g. `~/.bashrc` or `~/.zshrc`) to enable completions permanently in every terminal!
 
 ---
 
