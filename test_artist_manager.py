@@ -191,14 +191,15 @@ def test_download_single_track(tmp_path):
     artist_dir = tmp_path / "songs" / "Lana Del Rey"
     artist_dir.mkdir(parents=True)
     expected = artist_dir / "Born To Die.m4a"
-    expected.write_text("audio")
 
-    with patch("subprocess.run") as mock_run:
+    def create_file(*args, **kwargs):
+        expected.write_text("audio")
         mock_proc = MagicMock()
         mock_proc.returncode = 0
-        mock_run.return_value = mock_proc
+        return mock_proc
 
-        success, path = download_single_track(
+    with patch("subprocess.run", side_effect=create_file) as mock_run:
+        success, path, skipped = download_single_track(
             "Lana Del Rey - Born To Die",
             str(artist_dir),
             None,
@@ -209,6 +210,7 @@ def test_download_single_track(tmp_path):
         )
         assert success is True
         assert path == str(expected)
+        assert skipped is False
         mock_run.assert_called_once()
         args = mock_run.call_args[0][0]
         assert "./env/bin/yt-dlp" in args
@@ -388,10 +390,53 @@ def test_run_yt_download_deduplicates_tracks(tmp_path):
         mock_download.assert_called_once()
 
 
+def test_download_single_track_skips_if_canonical_exists(tmp_path):
+    from artist_manager import download_single_track
+    artist_dir = tmp_path / "songs" / "Lana Del Rey"
+    artist_dir.mkdir(parents=True)
+    canonical = artist_dir / "Born To Die.m4a"
+    canonical.write_text("already embedded audio")
+
+    with patch("artist_manager.search_itunes") as mock_search, \
+         patch("subprocess.run") as mock_run:
+        
+        mock_search.return_value = {"trackName": "Born To Die"}
+
+        success, path, skipped = download_single_track(
+            "Lana Del Rey - Born To Die",
+            str(artist_dir),
+            None,
+            None,
+            "m4a",
+            1,
+            1,
+        )
+        assert success is True
+        assert path == str(canonical)
+        assert skipped is True
+        mock_run.assert_not_called()
 
 
+def test_download_single_track_skips_if_expected_exists(tmp_path):
+    from artist_manager import download_single_track
+    artist_dir = tmp_path / "songs" / "Lana Del Rey"
+    artist_dir.mkdir(parents=True)
+    expected = artist_dir / "Born To Die.m4a"
+    expected.write_text("raw downloaded audio")
 
+    with patch("artist_manager.search_itunes", return_value=None), \
+         patch("subprocess.run") as mock_run:
 
-
-
-
+        success, path, skipped = download_single_track(
+            "Lana Del Rey - Born To Die",
+            str(artist_dir),
+            None,
+            None,
+            "m4a",
+            1,
+            1,
+        )
+        assert success is True
+        assert path == str(expected)
+        assert skipped is False
+        mock_run.assert_not_called()

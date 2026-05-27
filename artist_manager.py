@@ -20,6 +20,7 @@ from metadata_embedder import (
     embed_m4a_metadata,
     parse_track_query,
     sanitize_filename,
+    search_itunes,
 )
 
 console = Console()
@@ -161,9 +162,27 @@ def extract_tracks_from_csv(csv_path):
 
 def download_single_track(track, artist_dir, cookies_path, cookies_from_browser, audio_format, index, total):
     safe_print(f"[{index}/{total}] Starting search & download: {track}")
-    _, title = parse_track_query(track)
+    artist, title = parse_track_query(track)
     output_stem = sanitize_filename(title or track)
     expected_path = os.path.join(artist_dir, f"{output_stem}.{audio_format}")
+
+    # 1. Check if the canonical embedded file already exists
+    if audio_format == "m4a":
+        try:
+            match = search_itunes(artist, title)
+            if match:
+                canonical_name = sanitize_filename(match["trackName"])
+                canonical_path = os.path.join(artist_dir, f"{canonical_name}.{audio_format}")
+                if os.path.exists(canonical_path) and os.path.getsize(canonical_path) > 0:
+                    safe_print(f"[{index}/{total}] [bold yellow]Skipping download (already fully embedded):[/bold yellow] {track}")
+                    return True, canonical_path, True
+        except Exception:
+            pass
+
+    # 2. Check if the original expected file already exists on disk
+    if os.path.exists(expected_path) and os.path.getsize(expected_path) > 0:
+        safe_print(f"[{index}/{total}] [bold yellow]Skipping download (file already exists):[/bold yellow] {track}")
+        return True, expected_path, False
 
     cmd = [
         "./env/bin/yt-dlp",
@@ -197,17 +216,17 @@ def download_single_track(track, artist_dir, cookies_path, cookies_from_browser,
         )
         if process.returncode == 0 and os.path.exists(expected_path):
             safe_print(f"[{index}/{total}] [bold green]Successfully downloaded:[/bold green] {track}")
-            return True, expected_path
+            return True, expected_path, False
 
         err_msg = process.stderr or process.stdout or ""
         last_lines = "\n".join(
             [line.strip() for line in err_msg.strip().split("\n") if line.strip()][-3:]
         )
         safe_print(f"[{index}/{total}] [bold red]Failed to download '{track}':[/bold red]\n{last_lines}")
-        return False, None
+        return False, None, False
     except Exception as e:
         safe_print(f"[{index}/{total}] [bold red]Error downloading '{track}':[/bold red] {e}")
-        return False, None
+        return False, None, False
 
 
 def embed_downloaded_track(track, audio_path, index, total, audio_format):
@@ -376,19 +395,26 @@ def run_yt_download(artist_name, cookies_path=None, cookies_from_browser=None, a
             track = download_futures[future]
             index = track_indexes[track]
             try:
-                success, audio_path, *rest = future.result()
+                res = future.result()
+                success = res[0]
+                audio_path = res[1]
+                skipped_embedding = res[2] if len(res) > 2 else False
+
                 if success and audio_path:
                     success_count += 1
-                    embed_futures.append(
-                        embed_executor.submit(
-                            embed_downloaded_track,
-                            track,
-                            audio_path,
-                            index,
-                            len(tracks),
-                            audio_format,
+                    if not skipped_embedding:
+                        embed_futures.append(
+                            embed_executor.submit(
+                                embed_downloaded_track,
+                                track,
+                                audio_path,
+                                index,
+                                len(tracks),
+                                audio_format,
+                            )
                         )
-                    )
+                    else:
+                        embed_success_count += 1
                 else:
                     failure_count += 1
             except Exception as exc:
