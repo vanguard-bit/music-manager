@@ -153,6 +153,40 @@ class TestCmdStatus:
         args = build_parser().parse_args(["status", "Fail Artist", "--show-failed"])
         cmd_status(args)  # should render the failure detail table
 
+    def test_status_shows_tracklist_duplicates(self, tmp_path, monkeypatch, capsys):
+        music_dir = tmp_path / "music"
+        music_dir.mkdir()
+        db_path = music_dir / "music_manager.db"
+        _init_test_db(db_path, monkeypatch)
+
+        import music_manager.config as cfg
+        import music_manager.database as db_mod
+        monkeypatch.setattr(cfg, "MUSIC_DIR", str(music_dir))
+        monkeypatch.setattr(db_mod, "MUSIC_DIR", str(music_dir))
+
+        artist_dir = music_dir / "artist" / "Dup Artist"
+        artist_dir.mkdir(parents=True)
+        (artist_dir / "tracks.txt").write_text(
+            "Dup Artist - Song A\n"
+            "Dup Artist - Song B\n"
+            "Dup Artist - Song A\n"
+        )
+
+        with db_mod.get_db_connection() as conn:
+            with conn:
+                aid = db_mod.get_or_create_artist(conn, "Dup Artist")
+                db_mod.upsert_track(conn, aid, None, "Dup Artist - Song A", "Song A", "completed")
+                db_mod.upsert_track(conn, aid, None, "Dup Artist - Song B", "Song B", "pending")
+
+        from music_manager.cli import build_parser, cmd_status
+        args = build_parser().parse_args(["status", "Dup Artist"])
+        cmd_status(args)
+
+        output = capsys.readouterr().out
+        assert "duplicate row(s) in tracklist" in output
+        assert "Dup Artist - Song A" in output
+        assert "×2" in output
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # cmd_sync — error path (no actual downloads triggered)

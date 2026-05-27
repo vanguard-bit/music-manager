@@ -190,6 +190,73 @@ def extract_tracks_from_csv(csv_path):
         pass
     return tracks
 
+def load_collection_tracklist(name, is_playlist=False):
+    """Load raw track entries from the collection's CSV or tracks.txt file."""
+    artist_dir = get_collection_dir(name, is_playlist=is_playlist)
+
+    tracks = []
+    csv_files = glob.glob(os.path.join(artist_dir, "*.csv"))
+    if csv_files:
+        tracks = extract_tracks_from_csv(csv_files[0])
+
+    if not tracks:
+        tracks_file = os.path.join(artist_dir, "tracks.txt")
+        if os.path.exists(tracks_file):
+            with open(tracks_file, "r", encoding="utf-8") as f:
+                tracks = [line.strip() for line in f if line.strip()]
+
+    return tracks
+
+
+def find_tracklist_duplicates(tracks):
+    """Return entries that appear more than once, preserving first-seen order."""
+    counts = {}
+    order = []
+    for track in tracks:
+        if track not in counts:
+            counts[track] = 0
+            order.append(track)
+        counts[track] += 1
+    return [
+        {"query": track, "count": counts[track]}
+        for track in order
+        if counts[track] > 1
+    ]
+
+
+def dedupe_tracklist_preserve_order(tracks):
+    seen = set()
+    deduped = []
+    for track in tracks:
+        if track not in seen:
+            seen.add(track)
+            deduped.append(track)
+    return deduped
+
+
+def format_tracklist_duplicate_warning(duplicates, raw_count=None, unique_count=None):
+    """Return Rich-markup lines describing duplicate tracklist rows."""
+    if not duplicates:
+        return []
+
+    extra = sum(item["count"] - 1 for item in duplicates)
+    if raw_count is not None and unique_count is not None:
+        header = (
+            f"[yellow]⚠ {extra} duplicate row(s) in tracklist "
+            f"({raw_count} rows → {unique_count} unique)[/yellow]"
+        )
+    else:
+        header = (
+            f"[yellow]⚠ {extra} duplicate row(s) in tracklist "
+            f"({len(duplicates)} repeated entries)[/yellow]"
+        )
+
+    lines = [header]
+    for item in duplicates:
+        lines.append(f"  [dim]•[/dim] {item['query']} [yellow](×{item['count']})[/yellow]")
+    return lines
+
+
 def bootstrap_collection(name, is_playlist=False, sync_delete=False):
     """Seed the database from the collection's tracklist file.
 
@@ -202,34 +269,16 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
                       When False (default), only upsert — never delete.
 
     Returns:
-        dict with keys 'upserted' and 'removed'.
+        dict with keys 'upserted', 'removed', 'raw_count', and 'duplicates'.
     """
     init_db()
     artist_dir = get_collection_dir(name, is_playlist=is_playlist)
     if not os.path.exists(artist_dir):
         os.makedirs(artist_dir, exist_ok=True)
 
-    # Read tracks from CSV or txt
-    tracks = []
-    csv_files = glob.glob(os.path.join(artist_dir, "*.csv"))
-    if csv_files:
-        tracks = extract_tracks_from_csv(csv_files[0])
-
-    # Fallback to tracks.txt if csv is missing or empty
-    if not tracks:
-        tracks_file = os.path.join(artist_dir, "tracks.txt")
-        if os.path.exists(tracks_file):
-            with open(tracks_file, "r", encoding="utf-8") as f:
-                tracks = [line.strip() for line in f if line.strip()]
-
-    # Deduplicate while preserving order
-    seen = set()
-    deduped = []
-    for t in tracks:
-        if t not in seen:
-            seen.add(t)
-            deduped.append(t)
-    tracks = deduped
+    raw_tracks = load_collection_tracklist(name, is_playlist=is_playlist)
+    duplicates = find_tracklist_duplicates(raw_tracks)
+    tracks = dedupe_tracklist_preserve_order(raw_tracks)
     tracklist_set = set(tracks)
 
     # Cache files on disk once to avoid O(N^2) listdirs
@@ -334,7 +383,12 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
 
                 upsert_track(conn, artist_id, None, track, title, status, file_path)
 
-    return {"upserted": len(tracks), "removed": removed}
+    return {
+        "upserted": len(tracks),
+        "removed": removed,
+        "raw_count": len(raw_tracks),
+        "duplicates": duplicates,
+    }
 
 def bootstrap_artist(artist_name, sync_delete=False):
     """Legacy wrapper for backwards-compatibility."""

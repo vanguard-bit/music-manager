@@ -206,6 +206,17 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
     # 1. Bootstrap artist tracks (true sync: add new + remove stale)
     result = bootstrap_collection(artist_name, is_playlist=is_playlist, sync_delete=True)
     removed = result.get("removed", 0)
+    from music_manager.database import format_tracklist_duplicate_warning
+
+    duplicate_lines = format_tracklist_duplicate_warning(
+        result.get("duplicates", []),
+        raw_count=result.get("raw_count"),
+        unique_count=result.get("upserted"),
+    )
+    for line in duplicate_lines:
+        safe_print(line)
+    if duplicate_lines:
+        safe_print("")
     if removed:
         safe_print(f"[dim]Removed {removed} track(s) no longer in tracklist.[/dim]")
  

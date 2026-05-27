@@ -22,6 +22,17 @@ from rich import box
 console = Console()
 
 
+def print_tracklist_duplicates(duplicates, raw_count=None, unique_count=None):
+    """Print a warning when the tracklist file contains duplicate rows."""
+    from music_manager.database import format_tracklist_duplicate_warning
+
+    lines = format_tracklist_duplicate_warning(duplicates, raw_count, unique_count)
+    for line in lines:
+        console.print(line)
+    if lines:
+        console.print()
+
+
 # ---------------------------------------------------------------------------
 # Subcommand handlers
 # ---------------------------------------------------------------------------
@@ -69,6 +80,11 @@ def cmd_bootstrap(args):
         result = bootstrap_collection(artist, is_playlist=is_playlist, sync_delete=sync_delete)
         removed = result.get("removed", 0)
         upserted = result.get("upserted", 0)
+        print_tracklist_duplicates(
+            result.get("duplicates", []),
+            raw_count=result.get("raw_count"),
+            unique_count=upserted,
+        )
         console.print(f"[bold green]✓ Bootstrap complete for '{artist}'.[/bold green]  "
                       f"[dim]{upserted} tracks upserted, {removed} removed.[/dim]")
     except Exception as exc:
@@ -215,11 +231,25 @@ def cmd_delete(args):
 
 def cmd_status(args):
     """Show track statuses for an artist or playlist."""
-    from music_manager.database import get_db_connection
+    from music_manager.database import (
+        get_db_connection,
+        load_collection_tracklist,
+        find_tracklist_duplicates,
+        dedupe_tracklist_preserve_order,
+    )
 
     artist = args.artist
     is_playlist = getattr(args, "playlist", False)
     coll_type = "playlist" if is_playlist else "artist"
+
+    raw_tracks = load_collection_tracklist(artist, is_playlist=is_playlist)
+    duplicates = find_tracklist_duplicates(raw_tracks)
+    if duplicates:
+        print_tracklist_duplicates(
+            duplicates,
+            raw_count=len(raw_tracks),
+            unique_count=len(dedupe_tracklist_preserve_order(raw_tracks)),
+        )
 
     with get_db_connection() as conn:
         cursor = conn.cursor()

@@ -3,6 +3,84 @@ import sqlite3
 from unittest.mock import patch
 import pytest
 
+def test_find_tracklist_duplicates():
+    from music_manager.database import find_tracklist_duplicates, dedupe_tracklist_preserve_order
+
+    raw = [
+        "Lana Del Rey - Born To Die",
+        "Lana Del Rey - Video Games",
+        "Lana Del Rey - Born To Die",
+        "Lana Del Rey - Born To Die",
+    ]
+    duplicates = find_tracklist_duplicates(raw)
+
+    assert duplicates == [
+        {"query": "Lana Del Rey - Born To Die", "count": 3},
+    ]
+    assert dedupe_tracklist_preserve_order(raw) == [
+        "Lana Del Rey - Born To Die",
+        "Lana Del Rey - Video Games",
+    ]
+
+
+def test_load_collection_tracklist_csv_duplicates(tmp_path):
+    test_music_dir = tmp_path / "music"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)):
+
+        from music_manager.database import load_collection_tracklist, find_tracklist_duplicates
+
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+
+        csv_path = artist_dir / "playlist.csv"
+        csv_path.write_text(
+            "Track Name,Artist Name(s)\n"
+            "Born To Die,Lana Del Rey\n"
+            "Video Games,Lana Del Rey\n"
+            "Born To Die,Lana Del Rey\n",
+            encoding="utf-8",
+        )
+
+        raw_tracks = load_collection_tracklist("Lana Del Rey")
+        duplicates = find_tracklist_duplicates(raw_tracks)
+
+        assert len(raw_tracks) == 3
+        assert duplicates == [{"query": "Lana Del Rey - Born To Die", "count": 2}]
+
+
+def test_bootstrap_reports_tracklist_duplicates(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import bootstrap_artist, get_db_connection
+
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+        (artist_dir / "tracks.txt").write_text(
+            "Lana Del Rey - Born To Die\n"
+            "Lana Del Rey - Video Games\n"
+            "Lana Del Rey - Born To Die\n"
+        )
+
+        result = bootstrap_artist("Lana Del Rey")
+
+        assert result["raw_count"] == 3
+        assert result["upserted"] == 2
+        assert result["duplicates"] == [{"query": "Lana Del Rey - Born To Die", "count": 2}]
+
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) AS n FROM tracks")
+            assert cursor.fetchone()["n"] == 2
+
+
 def test_init_db(tmp_path):
     test_music_dir = tmp_path / "music"
     test_db_path = test_music_dir / "music_manager.db"
