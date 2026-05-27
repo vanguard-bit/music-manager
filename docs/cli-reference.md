@@ -2,6 +2,8 @@
 
 Complete reference for all `music-manager` subcommands.
 
+Install the CLI with `pip install -e .` or `uv sync`, then run `music-manager <command> …`. Equivalent: `python main.py <command> …` from the project root.
+
 ---
 
 ## Global Options
@@ -33,7 +35,7 @@ python main.py sync <name> [-p] [--threads N] [--format FMT] [--cookies-from-bro
 1. Calls `bootstrap` with `sync_delete=True` — adds new tracks from the CSV, removes stale ones from the database, and physically deletes their files from disk.
 2. Performs **instant in-memory hardlink deduplication** — checks if a pending track is already completed elsewhere in the library. If found, it creates a hardlink instead of downloading it, saving massive disk space and downloading in under a microsecond!
 3. Downloads any remaining tracks with `status != 'completed'` concurrently using `yt-dlp`.
-4. Embeds iTunes metadata and synced lyrics after each download.
+4. Embeds iTunes metadata and synced lyrics after each download (album-first when `tracks.album` is set from CSV).
 5. Cleans up artefacts from the collection folder.
 
 **Exit codes:** `0` on success, `1` on any failure.
@@ -200,3 +202,91 @@ python main.py tui
 | Sync | Enter thread count, then watch live output |
 
 Ctrl+C exits cleanly from any screen.
+
+---
+
+## `repair-paths` — Rename files to canonical titles
+
+For **completed** tracks, looks up iTunes metadata, renames `.m4a` / `.lrc` files inside the collection folder to the canonical title, and updates `file_path` in the database.
+
+```
+music-manager repair-paths <name> [-p] [--dry-run]
+```
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `name` | required | Artist or playlist name |
+| `-p`, `--playlist` | off | Target a playlist instead of an artist |
+| `--dry-run` | off | Preview renames and DB updates without writing changes |
+
+**Notes:**
+
+- Only affects files inside the collection directory (playlist hardlinks are repaired separately).
+- Uses album from the DB when available for metadata lookup.
+
+**Examples:**
+
+```bash
+music-manager repair-paths "Sabrina Carpenter"
+music-manager repair-paths "Chill Hits" -p --dry-run
+```
+
+---
+
+## `re-embed` — Re-embed metadata on existing files
+
+Re-fetches iTunes metadata and LRCLIB lyrics, writes M4A tags, renames to the canonical title, and updates the database. **Does not run yt-dlp** — use this when files are already on disk but untagged, failed embed, or have wrong tags.
+
+```
+music-manager re-embed <name> [-p] (--all | --track TITLE [TITLE …]) [--threads N] [--dry-run]
+```
+
+Exactly one of `--all` or `--track` is required.
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `name` | required | Artist or playlist name |
+| `-p`, `--playlist` | off | Target a playlist instead of an artist |
+| `--all` | — | Re-embed every track in the collection |
+| `--track TITLE …` | — | Re-embed tracks whose title or query contains any `TITLE` (case-insensitive). Pass multiple titles for a batch. |
+| `--threads N` | `3` | Concurrent embed workers (`1` = sequential) |
+| `--dry-run` | off | Show progress and counts without writing tags or DB changes |
+
+**What it does:**
+
+1. Selects tracks from the database (`--all` or substring match on `--track`).
+2. Finds each `.m4a` in the collection folder (DB path or fuzzy filename match).
+3. Calls `resolve_itunes_metadata` using the **artist from the track query** (`Artist - Title`), not the folder name.
+4. Embeds tags, artwork (1200×1200, cached once per iTunes album), and synced lyrics.
+5. Sets `status = completed` on success or `failed` with a reason on failure.
+
+**Performance:**
+
+- **Parallel:** `--threads` runs multiple embeds at once (network-bound).
+- **Art cache:** album cover is downloaded once per iTunes `collectionId`, then reused for every track on that album — no quality downgrade (same 1200×1200 JPEG as before).
+
+**Exit codes:** `0` on success, `1` if any track failed (not in `--dry-run`).
+
+**Examples:**
+
+```bash
+# Re-embed an entire artist library
+music-manager re-embed "Lana Del Rey" --all --threads 5
+
+# Fix a few tracks after a failed sync
+music-manager re-embed "Lana Del Rey" --track "Diet Mountain Dew" "National Anthem"
+
+# Preview what would run
+music-manager re-embed "Lana Del Rey" --all --dry-run
+
+# Playlist
+music-manager re-embed "Chill Hits" -p --all
+```
+
+**When to use `re-embed` vs `sync`:**
+
+| Situation | Command |
+|-----------|---------|
+| File missing, need YouTube download | `sync` |
+| File exists, tags missing or wrong | `re-embed` |
+| File exists, wrong filename only | `repair-paths` |

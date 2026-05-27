@@ -7,12 +7,12 @@ from rich.console import Console
 
 from music_manager.config import PROJECT_ROOT, COOKIES_PATH, MUSIC_DIR
 from music_manager.metadata import (
-    search_itunes,
     sanitize_filename,
     parse_track_query,
     cleanup_artist_dir,
     embed_m4a_metadata,
     resolve_canonical_title,
+    resolve_itunes_metadata,
 )
 
 console = Console()
@@ -59,7 +59,7 @@ def deduplicate_by_hardlink(expected_path, completed_cache, title):
     return False, None
 
 
-def download_single_track(track_query, artist_dir, cookies_from_browser=None, audio_format="m4a", index=1, total=1, completed_cache=None, artist_id=None):
+def download_single_track(track_query, artist_dir, cookies_from_browser=None, audio_format="m4a", index=1, total=1, completed_cache=None, artist_id=None, album=None):
     """
     Downloads a single track using yt-dlp.
     Checks the SQLite database and filesystem first to skip already downloaded or canonical files.
@@ -100,7 +100,7 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
     # 2. Check if the canonical embedded file already exists on the filesystem
     if audio_format == "m4a":
         try:
-            match = search_itunes(artist, title)
+            match = resolve_itunes_metadata(artist, title, album)
             if match:
                 canonical_name = sanitize_filename(
                     resolve_canonical_title(match["trackName"], title)
@@ -168,10 +168,10 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
         return False, None, False
 
 
-def embed_track_task(track_id, audio_path, artist, title):
+def embed_track_task(track_id, audio_path, artist, title, album=None):
     """Embedded task runner for embedding metadata in a track."""
     try:
-        success, final_path = embed_m4a_metadata(audio_path, artist, title)
+        success, final_path = embed_m4a_metadata(audio_path, artist, title, album=album)
         if success:
             from music_manager.database import get_db_connection
             with get_db_connection() as conn:
@@ -256,7 +256,7 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT id, query, title FROM tracks WHERE artist_id = ? AND status != 'completed'",
+            "SELECT id, query, title, album FROM tracks WHERE artist_id = ? AND status != 'completed'",
             (artist_id,)
         )
         pending_tracks = [dict(r) for r in cursor.fetchall()]
@@ -289,7 +289,8 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
                 index=i,
                 total=total,
                 completed_cache=completed_cache,
-                artist_id=artist_id
+                artist_id=artist_id,
+                album=track.get("album"),
             )
             download_futures[future] = track
 
@@ -298,6 +299,7 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
             track_id = track["id"]
             track_query = track["query"]
             title = track["title"]
+            album = track.get("album")
 
             try:
                 success, audio_path, skipped = future.result()
@@ -317,7 +319,8 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
                             track_id,
                             audio_path,
                             artist_name,
-                            title
+                            title,
+                            album,
                         )
                         embed_futures.append(embed_future)
                 else:

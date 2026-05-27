@@ -13,9 +13,12 @@ Subcommands
   remove    <name>   Remove specific tracks from the database (files on disk are untouched).
   delete    <name>   Remove specific tracks from the DB and delete files.
   repair-paths <name> Rename completed tracks to canonical titles and fix DB paths.
+  re-embed   <name>   Re-fetch iTunes metadata and embed tags into existing files
+                      (--all | --track …, --threads, --dry-run).
 """
 import argparse
 import sys
+import threading
 from rich.console import Console
 from rich.table import Table
 from rich import box
@@ -396,6 +399,99 @@ def cmd_repair_paths(args):
     )
 
 
+def cmd_reembed(args):
+    """Re-fetch iTunes metadata and embed tags into existing audio files."""
+    from rich.progress import (
+        BarColumn,
+        MofNCompleteColumn,
+        Progress,
+        SpinnerColumn,
+        TextColumn,
+        TimeElapsedColumn,
+    )
+
+    from music_manager.database import reembed_collection
+
+    artist = args.artist
+    is_playlist = getattr(args, "playlist", False)
+    coll_type = "playlist" if is_playlist else "artist"
+    mode = "dry run" if args.dry_run else "re-embed"
+    scope = "all tracks" if args.all else f"{len(args.track)} track selection(s)"
+    threads = max(1, args.threads)
+
+    console.print(
+        f"\n[bold cyan]Re-embedding metadata[/bold cyan] ({mode}, {scope}, "
+        f"{threads} thread{'s' if threads != 1 else ''}) "
+        f"for {coll_type}: [bold]{artist}[/bold]\n"
+    )
+
+    progress_lock = threading.Lock()
+
+    def on_progress(current, total, query, event):
+        with progress_lock:
+            if event == "init":
+                progress.update(task_id, total=total or 1)
+                return
+            label = query if len(query) <= 55 else query[:52] + "..."
+            if event == "start":
+                progress.update(task_id, completed=current - 1, description=label)
+            elif event in ("success", "fail"):
+                progress.update(task_id, completed=current, description=label)
+
+    try:
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=console,
+            transient=False,
+        ) as progress:
+            task_id = progress.add_task("Preparing…", total=1)
+            result = reembed_collection(
+                artist,
+                is_playlist=is_playlist,
+                track_fragments=args.track,
+                all_tracks=args.all,
+                dry_run=args.dry_run,
+                progress_callback=on_progress,
+                threads=threads,
+            )
+    except LookupError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        console.print("Run [bold]bootstrap[/bold] or [bold]sync[/bold] first.")
+        return
+    except FileNotFoundError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        return
+
+    if result["selected"] == 0:
+        console.print(
+            f"[yellow]No tracks matched the selection for {coll_type} '{artist}'.[/yellow]"
+        )
+        return
+
+    if result["failed"]:
+        fail_table = Table(title="Re-embed Failures", box=box.SIMPLE_HEAD, header_style="bold red")
+        fail_table.add_column("Query", ratio=2)
+        fail_table.add_column("Reason", ratio=2)
+        for item in result["failed"]:
+            fail_table.add_row(item["query"], item["reason"])
+        console.print(fail_table)
+        console.print()
+
+    suffix = " (no changes written)" if args.dry_run else ""
+    console.print()
+    console.print(
+        f"[bold green]✓ Re-embed complete for '{artist}'.[/bold green]{suffix}  "
+        f"[dim]{result['embedded']}/{result['selected']} embedded, "
+        f"{len(result['failed'])} failed.[/dim]"
+    )
+    if result["failed"] and not args.dry_run:
+        sys.exit(1)
+
+
 def cmd_list(args):
     """List all artists and playlists in the database."""
     from music_manager.database import get_all_artist_stats
@@ -598,6 +694,27 @@ def build_parser():
     p_repair.add_argument("--dry-run", action="store_true",
                           help="Preview renames and DB updates without writing changes.")
     p_repair.set_defaults(func=cmd_repair_paths)
+
+    # re-embed
+    p_reembed = subparsers.add_parser(
+        "re-embed",
+        help="Re-fetch iTunes metadata and embed tags into existing audio files.",
+    )
+    p_reembed.add_argument("artist", help="Artist or playlist name.").completer = artist_completer
+    p_reembed.add_argument("-p", "--playlist", action="store_true",
+                           help="Target a playlist instead of an artist.")
+    p_reembed.add_argument("--dry-run", action="store_true",
+                           help="Preview which tracks would be re-embedded without writing changes.")
+    grp_reembed = p_reembed.add_mutually_exclusive_group(required=True)
+    grp_reembed.add_argument("--all", action="store_true",
+                             help="Re-embed ALL tracks for this artist/playlist.")
+    grp_reembed.add_argument("--track", nargs="+", metavar="TITLE",
+                             help="Re-embed tracks whose title/query contains any TITLE (case-insensitive). "
+                                  "Pass multiple titles to re-embed several tracks at once.")
+    p_reembed.add_argument("--threads", type=int, default=3, metavar="N",
+                           help="Concurrent embed workers (default: 3). Use 1 for sequential.")
+
+    p_reembed.set_defaults(func=cmd_reembed)
 
     return parser
 

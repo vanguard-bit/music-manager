@@ -13,7 +13,7 @@ music_manager/
 ├── database.py       SQLite schema, CRUD, bootstrap/sync/collection logic
 ├── metadata.py       iTunes API, LRCLIB lyrics, Mutagen embedding
 ├── downloader.py     yt-dlp subprocess runner, hardlink deduplicator, concurrent queue
-├── cli.py            argparse frontend (sync/bootstrap/status/list/remove)
+├── cli.py            argparse frontend (sync/bootstrap/status/list/remove/repair-paths/re-embed)
 └── tui.py            Rich interactive TUI (artists/playlists browser)
 ```
 
@@ -51,15 +51,50 @@ Tracklist (CSV / TXT)
         │    • run yt-dlp subprocess
         │
         └── embed_track_task()      (sequential executor, 1 thread)
-             • search_itunes()      ← metadata.py (lru_cache)
-             • fetch artwork
-             • fetch_synced_lyrics() ← LRCLIB
-             • write M4A tags       ← Mutagen
+             • resolve_itunes_metadata()  ← metadata.py (album-first, lru_cache)
+             • fetch_cover_for_match()    ← 1200×1200 art, cached per collectionId
+             • fetch_synced_lyrics()      ← LRCLIB
+             • write M4A tags             ← Mutagen
              • rename to canonical title
              • write .lrc file
              • cleanup_track_artifacts()
              • UPDATE tracks SET status='completed'
+
+  reembed_collection()         ← database.py (optional ThreadPoolExecutor)
+   • select tracks (--all | --track fragments)
+   • _reembed_one_track() → embed_m4a_metadata() per file
+   • _apply_reembed_result() → UPDATE tracks (per-thread DB connection)
+
+  repair_collection_paths()  ← database.py
+   • completed tracks only
+   • resolve_itunes_metadata + rename + UPDATE file_path
 ```
+
+---
+
+## Metadata lookup (`metadata.py`)
+
+```
+resolve_itunes_metadata(artist, title, album?)
+        │
+        ├─ album set? ──► resolve_track_on_album()
+        │                    • _search_album_collections (cached)
+        │                    • _get_album_tracks per matching collection (cached)
+        │                    • albums_match gate + passes_match_quality
+        │
+        └─ miss / no album ──► search_itunes(artist, title)
+                                  • quality filter, title match passes
+                                  • censored-keyword album walk fallback
+
+embed_m4a_metadata()
+        • resolve_itunes_metadata
+        • fetch_cover_for_match()  → _fetch_album_art_cached(collectionId)
+        • resolve_canonical_title (uncensored tracklist override)
+        • fetch_synced_lyrics
+        • MP4 tags + rename + .lrc
+```
+
+**Tracklist → DB:** `extract_tracks_from_csv()` reads `Album Name` / `album` into `tracks.album`. Bootstrap passes it to `upsert_track`; `NULL` on re-bootstrap does not wipe existing album (`COALESCE`).
 
 ---
 
@@ -123,6 +158,18 @@ Before triggering yt-dlp, `download_single_track` checks four things in order:
 2. **Hardlink Cache** — if the track is completed elsewhere in the library, hardlink it instantly and skip.
 3. **iTunes canonical path** — call `search_itunes` to find the canonical track name, check if that file exists. Catches tracks that were renamed after embedding.
 4. **Expected path** — check the sanitized output path (`{title}.m4a`). Catches partially-downloaded files.
+
+### Re-embed vs sync embed
+
+| | `sync` | `re-embed` |
+|---|--------|------------|
+| Downloads | Yes (yt-dlp) | No |
+| Embed artist | Collection folder name | Artist from `query` (`Artist - Title`) |
+| Parallelism | Download threads; embed serial | `--threads` on embed |
+| Artwork | Per track (cached per album in-process) | Same 1200×1200, cached per `collectionId` |
+| Status filter | `!= completed` | Any status with a file on disk |
+
+`sync` does **not** re-embed completed tracks. Use `re-embed` for tag fixes on existing files.
 
 ---
 

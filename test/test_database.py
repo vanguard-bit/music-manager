@@ -4,20 +4,21 @@ from unittest.mock import patch
 import pytest
 
 def test_find_tracklist_duplicates():
-    from music_manager.database import find_tracklist_duplicates, dedupe_tracklist_preserve_order
+    from music_manager.database import find_tracklist_duplicates, dedupe_tracklist_preserve_order, _make_track_entry
 
     raw = [
-        "Lana Del Rey - Born To Die",
-        "Lana Del Rey - Video Games",
-        "Lana Del Rey - Born To Die",
-        "Lana Del Rey - Born To Die",
+        _make_track_entry("Lana Del Rey", "Born To Die", "Born to Die"),
+        _make_track_entry("Lana Del Rey", "Video Games", "Born to Die"),
+        _make_track_entry("Lana Del Rey", "Born To Die", "Born to Die"),
+        _make_track_entry("Lana Del Rey", "Born To Die", "Born to Die"),
     ]
     duplicates = find_tracklist_duplicates(raw)
 
     assert duplicates == [
         {"query": "Lana Del Rey - Born To Die", "count": 3},
     ]
-    assert dedupe_tracklist_preserve_order(raw) == [
+    deduped = dedupe_tracklist_preserve_order(raw)
+    assert [entry["query"] for entry in deduped] == [
         "Lana Del Rey - Born To Die",
         "Lana Del Rey - Video Games",
     ]
@@ -36,10 +37,10 @@ def test_load_collection_tracklist_csv_duplicates(tmp_path):
 
         csv_path = artist_dir / "playlist.csv"
         csv_path.write_text(
-            "Track Name,Artist Name(s)\n"
-            "Born To Die,Lana Del Rey\n"
-            "Video Games,Lana Del Rey\n"
-            "Born To Die,Lana Del Rey\n",
+            "Track Name,Artist Name(s),Album Name\n"
+            "Born To Die,Lana Del Rey,Born to Die\n"
+            "Video Games,Lana Del Rey,Born to Die\n"
+            "Born To Die,Lana Del Rey,Born to Die\n",
             encoding="utf-8",
         )
 
@@ -47,7 +48,132 @@ def test_load_collection_tracklist_csv_duplicates(tmp_path):
         duplicates = find_tracklist_duplicates(raw_tracks)
 
         assert len(raw_tracks) == 3
+        assert raw_tracks[0]["album"] == "Born to Die"
         assert duplicates == [{"query": "Lana Del Rey - Born To Die", "count": 2}]
+
+
+def test_make_track_entry_whitespace_album_becomes_none():
+    from music_manager.database import _make_track_entry
+
+    entry = _make_track_entry("Lana Del Rey", "Born To Die", "   ")
+    assert entry["album"] is None
+
+
+def test_upsert_preserves_album_when_bootstrap_passes_none(tmp_path):
+    """Re-bootstrap from tracks.txt must not wipe album set via CSV."""
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import bootstrap_artist, get_db_connection
+
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+        (artist_dir / "playlist.csv").write_text(
+            "Track Name,Artist Name(s),Album Name\n"
+            "Summertime Sadness,Lana Del Rey,Born to Die\n",
+            encoding="utf-8",
+        )
+        bootstrap_artist("Lana Del Rey")
+
+        (artist_dir / "tracks.txt").write_text("Lana Del Rey - Summertime Sadness\n")
+        bootstrap_artist("Lana Del Rey")
+
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT album FROM tracks WHERE query = ?",
+                ("Lana Del Rey - Summertime Sadness",),
+            )
+            assert cursor.fetchone()["album"] == "Born to Die"
+
+
+def test_repair_collection_paths_passes_db_album_to_resolver(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import (
+            get_db_connection,
+            get_or_create_artist,
+            init_db,
+            repair_collection_paths,
+            upsert_track,
+        )
+
+        init_db()
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+        wrong_name = artist_dir / "Wrong Name.m4a"
+        wrong_name.write_text("audio")
+
+        with get_db_connection() as conn:
+            with conn:
+                artist_id = get_or_create_artist(conn, "Lana Del Rey")
+                upsert_track(
+                    conn,
+                    artist_id,
+                    None,
+                    "Lana Del Rey - Summertime Sadness",
+                    "Summertime Sadness",
+                    "completed",
+                    str(wrong_name),
+                    album="Born to Die",
+                )
+
+        itunes_result = {
+            "trackName": "Summertime Sadness",
+            "artistName": "Lana Del Rey",
+            "collectionName": "Born to Die",
+        }
+
+        with patch(
+            "music_manager.metadata.resolve_itunes_metadata",
+            return_value=itunes_result,
+        ) as mock_resolve:
+            repair_collection_paths("Lana Del Rey")
+
+        mock_resolve.assert_called()
+        assert mock_resolve.call_args[0] == (
+            "Lana Del Rey",
+            "Summertime Sadness",
+            "Born to Die",
+        )
+
+
+def test_bootstrap_stores_album_from_csv(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import bootstrap_artist, get_db_connection
+
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+        (artist_dir / "playlist.csv").write_text(
+            "Track Name,Artist Name(s),Album Name\n"
+            "Summertime Sadness,Lana Del Rey,Born to Die\n",
+            encoding="utf-8",
+        )
+
+        bootstrap_artist("Lana Del Rey")
+
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT album FROM tracks WHERE query = ?", ("Lana Del Rey - Summertime Sadness",))
+            assert cursor.fetchone()["album"] == "Born to Die"
 
 
 def test_bootstrap_reports_tracklist_duplicates(tmp_path):
@@ -124,7 +250,7 @@ def test_repair_collection_paths_renames_and_updates_db(tmp_path):
             "artistName": "Lana Del Rey",
         }
 
-        with patch("music_manager.metadata.search_itunes", return_value=itunes_result):
+        with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result):
             result = repair_collection_paths("Lana Del Rey")
 
         expected = artist_dir / "Fucked My Way Up To The Top.m4a"
@@ -180,7 +306,7 @@ def test_repair_collection_paths_dry_run_leaves_files_and_db(tmp_path):
 
         itunes_result = {"trackName": "F****d My Way Up to the Top", "artistName": "Lana Del Rey"}
 
-        with patch("music_manager.metadata.search_itunes", return_value=itunes_result):
+        with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result):
             result = repair_collection_paths("Lana Del Rey", dry_run=True)
 
         assert result["renamed"] == 1
@@ -191,6 +317,227 @@ def test_repair_collection_paths_dry_run_leaves_files_and_db(tmp_path):
             cursor = conn.cursor()
             cursor.execute("SELECT file_path FROM tracks")
             assert cursor.fetchone()["file_path"] == str(masked_file)
+
+
+def test_reembed_collection_all_tracks(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import (
+            get_db_connection,
+            get_or_create_artist,
+            init_db,
+            reembed_collection,
+            upsert_track,
+        )
+
+        init_db()
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+        (artist_dir / "Video Games.m4a").write_bytes(b"\x00" * 64)
+        (artist_dir / "Blue Jeans.m4a").write_bytes(b"\x00" * 64)
+
+        with get_db_connection() as conn:
+            with conn:
+                artist_id = get_or_create_artist(conn, "Lana Del Rey")
+                upsert_track(
+                    conn, artist_id, None,
+                    "Lana Del Rey - Video Games", "Video Games", "completed",
+                    str(artist_dir / "Video Games.m4a"), album="Born to Die",
+                )
+                upsert_track(
+                    conn, artist_id, None,
+                    "Lana Del Rey - Blue Jeans", "Blue Jeans", "failed",
+                    str(artist_dir / "Blue Jeans.m4a"), album="Born to Die",
+                )
+
+        def fake_embed(path, artist, title, album=None):
+            return True, path
+
+        with patch("music_manager.metadata.embed_m4a_metadata", side_effect=fake_embed) as mock_embed:
+            result = reembed_collection("Lana Del Rey", all_tracks=True)
+
+        assert result["embedded"] == 2
+        assert result["failed"] == []
+        assert mock_embed.call_count == 2
+
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT status FROM tracks ORDER BY title")
+            assert [row["status"] for row in cursor.fetchall()] == ["completed", "completed"]
+
+
+def test_reembed_collection_multiple_tracks(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import (
+            get_db_connection,
+            get_or_create_artist,
+            init_db,
+            reembed_collection,
+            upsert_track,
+        )
+
+        init_db()
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+        (artist_dir / "Video Games.m4a").write_bytes(b"\x00" * 64)
+        (artist_dir / "Blue Jeans.m4a").write_bytes(b"\x00" * 64)
+        (artist_dir / "Honeymoon.m4a").write_bytes(b"\x00" * 64)
+
+        with get_db_connection() as conn:
+            with conn:
+                artist_id = get_or_create_artist(conn, "Lana Del Rey")
+                for title in ("Video Games", "Blue Jeans", "Honeymoon"):
+                    upsert_track(
+                        conn, artist_id, None,
+                        f"Lana Del Rey - {title}", title, "pending",
+                        str(artist_dir / f"{title}.m4a"),
+                    )
+
+        with patch("music_manager.metadata.embed_m4a_metadata", return_value=(True, "ok.m4a")):
+            result = reembed_collection(
+                "Lana Del Rey",
+                track_fragments=["Video Games", "Honeymoon"],
+            )
+
+        assert result["embedded"] == 2
+        assert result["failed"] == []
+
+
+def test_reembed_collection_uses_query_artist_not_folder_name(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import (
+            get_db_connection,
+            get_or_create_artist,
+            init_db,
+            reembed_collection,
+            upsert_track,
+        )
+
+        init_db()
+        artist_dir = test_music_dir / "artist" / "Lana Del Ray"
+        artist_dir.mkdir(parents=True)
+        audio = artist_dir / "Diet Mountain Dew.m4a"
+        audio.write_bytes(b"\x00" * 64)
+
+        with get_db_connection() as conn:
+            with conn:
+                artist_id = get_or_create_artist(conn, "Lana Del Ray")
+                upsert_track(
+                    conn, artist_id, None,
+                    "Lana Del Rey - Diet Mountain Dew",
+                    "Diet Mountain Dew",
+                    "failed",
+                    str(audio),
+                    album="Born to Die",
+                )
+
+        with patch("music_manager.metadata.embed_m4a_metadata", return_value=(True, str(audio))) as mock_embed:
+            reembed_collection("Lana Del Ray", track_fragments=["Diet Mountain Dew"])
+
+        mock_embed.assert_called_once_with(
+            str(audio), "Lana Del Rey", "Diet Mountain Dew", album="Born to Die"
+        )
+
+
+def test_reembed_collection_dry_run(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import (
+            get_db_connection,
+            get_or_create_artist,
+            init_db,
+            reembed_collection,
+            upsert_track,
+        )
+
+        init_db()
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+        (artist_dir / "Video Games.m4a").write_bytes(b"\x00" * 64)
+
+        with get_db_connection() as conn:
+            with conn:
+                artist_id = get_or_create_artist(conn, "Lana Del Rey")
+                upsert_track(
+                    conn, artist_id, None,
+                    "Lana Del Rey - Video Games", "Video Games", "failed",
+                    str(artist_dir / "Video Games.m4a"),
+                )
+
+        with patch("music_manager.metadata.embed_m4a_metadata") as mock_embed:
+            result = reembed_collection("Lana Del Rey", all_tracks=True, dry_run=True)
+
+        assert result["embedded"] == 1
+        mock_embed.assert_not_called()
+
+        with get_db_connection() as conn:
+            assert conn.execute("SELECT status FROM tracks").fetchone()["status"] == "failed"
+
+
+def test_reembed_collection_parallel(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import (
+            get_db_connection,
+            get_or_create_artist,
+            init_db,
+            reembed_collection,
+            upsert_track,
+        )
+
+        init_db()
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+        for title in ("A", "B", "C"):
+            (artist_dir / f"{title}.m4a").write_bytes(b"\x00" * 64)
+
+        with get_db_connection() as conn:
+            with conn:
+                artist_id = get_or_create_artist(conn, "Lana Del Rey")
+                for title in ("A", "B", "C"):
+                    upsert_track(
+                        conn, artist_id, None,
+                        f"Lana Del Rey - {title}", title, "failed",
+                        str(artist_dir / f"{title}.m4a"),
+                    )
+
+        with patch("music_manager.metadata.embed_m4a_metadata", return_value=(True, "ok.m4a")) as mock_embed:
+            result = reembed_collection("Lana Del Rey", all_tracks=True, threads=3)
+
+        assert result["embedded"] == 3
+        assert mock_embed.call_count == 3
 
 
 def test_init_db(tmp_path):

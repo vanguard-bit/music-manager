@@ -2,6 +2,8 @@
 
 A step-by-step guide to every task you'd do with Music Manager.
 
+Commands are shown as `music-manager …` (installed via `pip install -e .`). You can also use `python main.py …` from the project root — they are equivalent.
+
 ---
 
 ## Table of contents
@@ -16,6 +18,9 @@ A step-by-step guide to every task you'd do with Music Manager.
 8. [Cookies and rate limits](#8-cookies-and-rate-limits)
 9. [Resetting an artist](#9-resetting-an-artist)
 10. [Syncing playlists and space-saving hardlinks](#10-syncing-playlists-and-space-saving-hardlinks)
+11. [Re-embedding metadata on existing files](#11-re-embedding-metadata-on-existing-files)
+12. [Repairing file paths after embed](#12-repairing-file-paths-after-embed)
+13. [Album-aware metadata (Spotify CSV)](#13-album-aware-metadata-spotify-csv)
 
 ---
 
@@ -187,16 +192,24 @@ A track ends up as `failed` when yt-dlp exits non-zero or metadata embedding fai
 | YouTube rate limit | Add `--cookies-from-browser firefox` |
 | yt-dlp outdated | `pip install -U yt-dlp` |
 | No search result | Track title is too ambiguous — edit `tracks.txt` to be more specific |
-| Metadata API failure | Transient iTunes/LRCLIB error — retry with `sync` |
+| Metadata API failure | Transient iTunes/LRCLIB error — retry with `re-embed` if file exists, else `sync` |
+| Embed failed, file on disk | `music-manager re-embed "Artist" --track "Title"` |
+| Wrong artist in tags (folder typo) | Fix folder/DB name, then `re-embed --all` |
 
-**Retry all failed tracks:**
+**Retry failed embeds (file already downloaded):**
 
 ```bash
-# 1. Delete failed tracks (deletes partial files from disk and removes DB entries)
-python main.py delete "Sabrina Carpenter" --failed
+music-manager re-embed "Sabrina Carpenter" --failed   # not a flag — use --all or --track
+music-manager re-embed "Sabrina Carpenter" --all --threads 5
+# Or target specific titles:
+music-manager re-embed "Sabrina Carpenter" --track "Problem Track"
+```
 
-# 2. Re-sync — bootstrap re-seeds them from the CSV as pending, then downloads
-python main.py sync "Sabrina Carpenter" --cookies-from-browser firefox
+**Retry failed downloads (no file / bad download):**
+
+```bash
+music-manager delete "Sabrina Carpenter" --failed
+music-manager sync "Sabrina Carpenter" --cookies-from-browser firefox
 ```
 
 ---
@@ -301,3 +314,88 @@ When you trigger the sync command on a playlist:
 2. **Instant Hardlinking:** If a physical match is found, Music Manager creates a **hardlink** from `artist/Sabrina Carpenter/Espresso.m4a` to `playlist/Chill Hits/Espresso.m4a` (it links the sidecar `.lrc` file as well!).
 3. **Zero Disk Space:** Hardlinks share the exact same sectors on disk, taking **zero additional disk space**! If you edit/delete one copy, the other remains perfectly intact.
 4. **Fast Downloads:** Any songs already in your library are linked instantly in under a microsecond, bypassing `yt-dlp` completely. Music Manager will only download the remaining tracks that are completely new to your library!
+
+---
+
+## 11. Re-embedding metadata on existing files
+
+**Goal:** Files are already downloaded (`.m4a` on disk) but tags are missing, embed failed, or you fixed the collection name and need fresh iTunes metadata — **without** re-running yt-dlp.
+
+```bash
+# Entire collection (recommended: use threads for large libraries)
+music-manager re-embed "Lana Del Rey" --all --threads 5
+
+# One track
+music-manager re-embed "Lana Del Rey" --track "Diet Mountain Dew"
+
+# Several tracks in one command
+music-manager re-embed "Lana Del Rey" --track "Diet Mountain Dew" "Honeymoon" "Video Games"
+
+# Preview only
+music-manager re-embed "Lana Del Rey" --all --dry-run
+```
+
+**What happens:**
+
+| Step | Behavior |
+|------|----------|
+| Selection | `--all` or substring match on title/query |
+| Lookup | iTunes via album from DB when set, else per-track search |
+| Artist | Taken from `Artist - Title` in the query, **not** the folder name |
+| Artwork | 1200×1200 JPEG, downloaded once per album and reused |
+| Lyrics | LRCLIB synced lyrics + sidecar `.lrc` |
+| DB | `completed` + `file_path` on success; `failed` + reason on error |
+
+**Progress:** A live bar shows current/total, elapsed time, and the track being processed.
+
+**When embed failed during `sync` but the file exists:**
+
+```bash
+music-manager re-embed "Lana Del Rey" --track "Diet Mountain Dew"
+```
+
+No need to reset status to `pending` or delete the file first.
+
+**Renaming the collection folder:** After `mv` and updating the DB (or `remove --all` + `bootstrap`), run `re-embed --all` so embed uses the correct query artist (`Lana Del Rey` in the CSV), not the old folder spelling.
+
+---
+
+## 12. Repairing file paths after embed
+
+**Goal:** Tags are correct but the filename or DB `file_path` is out of date (e.g. still `F____d My Way Up to the Top.m4a` after iTunes returned a censored name).
+
+```bash
+music-manager repair-paths "Lana Del Rey"
+music-manager repair-paths "Lana Del Rey" --dry-run   # preview
+```
+
+Only **completed** tracks are processed. Files are renamed inside the collection folder; playlist hardlinks are not moved (repair the playlist collection separately if needed).
+
+---
+
+## 13. Album-aware metadata (Spotify CSV)
+
+**Goal:** Keep consistent album tags across a release in Navidrome, Symphonium, or similar apps (avoid one album splitting into many iTunes variants).
+
+**Setup:** Export a Spotify playlist CSV with **`Album Name`** (standard Spotify export column). Bootstrap or sync reads it into `tracks.album`.
+
+```csv
+Track Name,Artist Name(s),Album Name
+Diet Mountain Dew,Lana Del Rey,Born to Die
+Video Games,Lana Del Rey,Born to Die
+```
+
+```bash
+music-manager bootstrap "Lana Del Rey"
+music-manager sync "Lana Del Rey"
+```
+
+**Lookup order:**
+
+1. Album-scoped iTunes search (match track on that album’s tracklist)
+2. Per-track iTunes search if album lookup fails
+3. Quality filters (wrong artist, karaoke/tribute releases rejected)
+
+**Without `Album Name`:** Behavior matches older per-track-only lookup; everything still works.
+
+**Re-bootstrap from `tracks.txt`:** If you later bootstrap from a TXT-only tracklist, existing `album` values in the DB are preserved (`COALESCE` on upsert).

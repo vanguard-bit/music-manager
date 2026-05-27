@@ -91,15 +91,15 @@ def get_or_create_artist(conn, name):
     """Legacy wrapper for backwards-compatibility."""
     return get_or_create_collection(conn, name, is_playlist=False)
 
-def upsert_track(conn, artist_id, spotify_uri, query, title, status, file_path=None):
+def upsert_track(conn, artist_id, spotify_uri, query, title, status, file_path=None, album=None):
     cursor = conn.cursor()
     if spotify_uri:
         cursor.execute("SELECT id FROM tracks WHERE spotify_uri = ?", (spotify_uri,))
         row = cursor.fetchone()
         if row:
             cursor.execute(
-                "UPDATE tracks SET status = ?, file_path = ?, spotify_uri = ? WHERE id = ?",
-                (status, file_path, spotify_uri, row["id"])
+                "UPDATE tracks SET status = ?, file_path = ?, spotify_uri = ?, album = COALESCE(?, album) WHERE id = ?",
+                (status, file_path, spotify_uri, album, row["id"])
             )
             return row["id"]
     
@@ -107,14 +107,14 @@ def upsert_track(conn, artist_id, spotify_uri, query, title, status, file_path=N
     row = cursor.fetchone()
     if row:
         cursor.execute(
-            "UPDATE tracks SET status = ?, file_path = ?, spotify_uri = COALESCE(?, spotify_uri) WHERE id = ?",
-            (status, file_path, spotify_uri, row["id"])
+            "UPDATE tracks SET status = ?, file_path = ?, spotify_uri = COALESCE(?, spotify_uri), album = COALESCE(?, album) WHERE id = ?",
+            (status, file_path, spotify_uri, album, row["id"])
         )
         return row["id"]
     else:
         cursor.execute(
-            "INSERT INTO tracks (artist_id, spotify_uri, query, title, status, file_path) VALUES (?, ?, ?, ?, ?, ?)",
-            (artist_id, spotify_uri, query, title, status, file_path)
+            "INSERT INTO tracks (artist_id, spotify_uri, query, title, status, file_path, album) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (artist_id, spotify_uri, query, title, status, file_path, album)
         )
         return cursor.lastrowid
 
@@ -157,8 +157,19 @@ def sanitize_filename(name):
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned or "track"
 
+def _make_track_entry(artist, title, album=None):
+    query = f"{artist.strip()} - {title.strip()}"
+    normalized_album = (album or "").strip() or None
+    return {
+        "query": query,
+        "artist": artist.strip(),
+        "title": title.strip(),
+        "album": normalized_album,
+    }
+
+
 def extract_tracks_from_csv(csv_path):
-    tracks = []
+    entries = []
     try:
         with open(csv_path, "r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
@@ -167,70 +178,96 @@ def extract_tracks_from_csv(csv_path):
                 return []
             track_key = None
             artist_key = None
+            album_key = None
             for h in headers:
                 h_lower = h.lower()
                 if "track name" in h_lower or h_lower == "title" or h_lower == "track":
                     track_key = h
                 elif "artist name" in h_lower or h_lower == "artist" or "artist(s)" in h_lower:
                     artist_key = h
+                elif "album name" in h_lower or h_lower == "album":
+                    album_key = h
             if track_key and artist_key:
                 for row in reader:
                     track_name = row.get(track_key)
                     artist_name = row.get(artist_key)
                     if track_name and artist_name:
-                        tracks.append(f"{artist_name.strip()} - {track_name.strip()}")
+                        album_name = row.get(album_key) if album_key else None
+                        entries.append(
+                            _make_track_entry(artist_name, track_name, album_name)
+                        )
             else:
                 f.seek(0)
                 next(f)
                 fallback_reader = csv.reader(f)
                 for row in fallback_reader:
                     if len(row) > 3:
-                        tracks.append(f"{row[3].strip()} - {row[1].strip()}")
+                        album_name = row[4].strip() if len(row) > 4 else None
+                        entries.append(
+                            _make_track_entry(row[3].strip(), row[1].strip(), album_name)
+                        )
     except Exception:
         pass
-    return tracks
+    return entries
 
 def load_collection_tracklist(name, is_playlist=False):
-    """Load raw track entries from the collection's CSV or tracks.txt file."""
+    """Load track entries from the collection's CSV or tracks.txt file."""
     artist_dir = get_collection_dir(name, is_playlist=is_playlist)
 
-    tracks = []
+    entries = []
     csv_files = glob.glob(os.path.join(artist_dir, "*.csv"))
     if csv_files:
-        tracks = extract_tracks_from_csv(csv_files[0])
+        entries = extract_tracks_from_csv(csv_files[0])
 
-    if not tracks:
+    if not entries:
         tracks_file = os.path.join(artist_dir, "tracks.txt")
         if os.path.exists(tracks_file):
             with open(tracks_file, "r", encoding="utf-8") as f:
-                tracks = [line.strip() for line in f if line.strip()]
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    artist, title = parse_track_query(line)
+                    entries.append(_make_track_entry(artist or "", title or line))
 
-    return tracks
+    return entries
 
 
-def find_tracklist_duplicates(tracks):
+def _entry_query(entry):
+    if isinstance(entry, str):
+        return entry
+    return entry["query"]
+
+
+def find_tracklist_duplicates(entries):
     """Return entries that appear more than once, preserving first-seen order."""
     counts = {}
     order = []
-    for track in tracks:
-        if track not in counts:
-            counts[track] = 0
-            order.append(track)
-        counts[track] += 1
+    for entry in entries:
+        query = _entry_query(entry)
+        if query not in counts:
+            counts[query] = 0
+            order.append(query)
+        counts[query] += 1
     return [
-        {"query": track, "count": counts[track]}
-        for track in order
-        if counts[track] > 1
+        {"query": query, "count": counts[query]}
+        for query in order
+        if counts[query] > 1
     ]
 
 
-def dedupe_tracklist_preserve_order(tracks):
+def dedupe_tracklist_preserve_order(entries):
     seen = set()
     deduped = []
-    for track in tracks:
-        if track not in seen:
-            seen.add(track)
-            deduped.append(track)
+    for entry in entries:
+        query = _entry_query(entry)
+        if query not in seen:
+            seen.add(query)
+            if isinstance(entry, str):
+                artist, title = parse_track_query(entry)
+                deduped.append(_make_track_entry(artist, title))
+            else:
+                deduped.append(entry)
     return deduped
 
 
@@ -279,7 +316,7 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
     raw_tracks = load_collection_tracklist(name, is_playlist=is_playlist)
     duplicates = find_tracklist_duplicates(raw_tracks)
     tracks = dedupe_tracklist_preserve_order(raw_tracks)
-    tracklist_set = set(tracks)
+    tracklist_set = {_entry_query(t) for t in tracks}
 
     # Cache files on disk once to avoid O(N^2) listdirs
     files_in_dir = os.listdir(artist_dir) if os.path.exists(artist_dir) else []
@@ -340,9 +377,18 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
             }
 
             # ── Upsert current tracklist ────────────────────────────────────
-            for track in tracks:
-                artist, title = parse_track_query(track)
-                output_stem = sanitize_filename(title or track)
+            for entry in tracks:
+                if isinstance(entry, str):
+                    artist, title = parse_track_query(entry)
+                    query = entry
+                    album = None
+                else:
+                    query = entry["query"]
+                    artist = entry.get("artist") or parse_track_query(query)[0]
+                    title = entry.get("title") or parse_track_query(query)[1]
+                    album = entry.get("album")
+
+                output_stem = sanitize_filename(title or query)
                 expected_name = f"{output_stem}.m4a"
 
                 file_path = None
@@ -371,7 +417,7 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
                 # "West Coast - The GRADES Icon Mix"), so the expected filename
                 # no longer matches anything in files_lower_map.
                 if status == "pending":
-                    existing = existing_rows.get(track)
+                    existing = existing_rows.get(query)
                     if (
                         existing
                         and existing["status"] == "completed"
@@ -381,7 +427,7 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
                         status = "completed"
                         file_path = existing["file_path"]
 
-                upsert_track(conn, artist_id, None, track, title, status, file_path)
+                upsert_track(conn, artist_id, None, query, title, status, file_path, album=album)
 
     return {
         "upserted": len(tracks),
@@ -440,7 +486,7 @@ def repair_collection_paths(name, is_playlist=False, dry_run=False):
     Only files inside the target collection directory are renamed. Other hardlinks
     (e.g. playlist copies of an artist file) keep their paths until repaired separately.
     """
-    from music_manager.metadata import search_itunes, resolve_canonical_title
+    from music_manager.metadata import resolve_itunes_metadata, resolve_canonical_title
 
     init_db()
     collection_dir = get_collection_dir(name, is_playlist=is_playlist)
@@ -467,7 +513,7 @@ def repair_collection_paths(name, is_playlist=False, dry_run=False):
         artist_id = row["id"]
 
         cursor.execute(
-            "SELECT id, query, title, file_path, status FROM tracks WHERE artist_id = ?",
+            "SELECT id, query, title, album, file_path, status FROM tracks WHERE artist_id = ?",
             (artist_id,),
         )
         tracks = cursor.fetchall()
@@ -480,11 +526,12 @@ def repair_collection_paths(name, is_playlist=False, dry_run=False):
 
                 query = track["query"]
                 title = track["title"]
+                album = track["album"]
                 artist, parsed_title = parse_track_query(query)
                 lookup_title = parsed_title or title
 
                 try:
-                    match = search_itunes(artist, lookup_title)
+                    match = resolve_itunes_metadata(artist, lookup_title, album)
                 except Exception:
                     match = None
 
@@ -530,5 +577,205 @@ def repair_collection_paths(name, is_playlist=False, dry_run=False):
                             (expected_path, track["id"]),
                         )
                     results["db_updated"] += 1
+
+    return results
+
+
+def _tracks_match_selection(track, track_fragments, all_tracks=False):
+    if all_tracks:
+        return True
+    if not track_fragments:
+        return False
+    title_lower = track["title"].lower()
+    query_lower = track["query"].lower()
+    return any(
+        fragment.lower() in title_lower or fragment.lower() in query_lower
+        for fragment in track_fragments
+    )
+
+
+def _reembed_one_track(track, collection_dir, dry_run):
+    """Embed a single track; returns a result dict (no DB writes)."""
+    from music_manager.metadata import embed_m4a_metadata, parse_track_query
+
+    query = track["query"]
+    title = track["title"]
+    album = track["album"]
+    artist, parsed_title = parse_track_query(query)
+    lookup_title = parsed_title or title
+
+    source_path = _resolve_source_audio_path(
+        collection_dir, track["file_path"], query, lookup_title
+    )
+    if not source_path:
+        return {
+            "track_id": track["id"],
+            "query": query,
+            "ok": False,
+            "reason": "no audio file found in collection folder",
+            "final_path": None,
+        }
+
+    if dry_run:
+        return {
+            "track_id": track["id"],
+            "query": query,
+            "ok": True,
+            "reason": None,
+            "final_path": source_path,
+        }
+
+    try:
+        success, final_path = embed_m4a_metadata(
+            source_path, artist, lookup_title, album=album
+        )
+    except Exception as exc:
+        return {
+            "track_id": track["id"],
+            "query": query,
+            "ok": False,
+            "reason": str(exc),
+            "final_path": None,
+        }
+
+    if not success:
+        return {
+            "track_id": track["id"],
+            "query": query,
+            "ok": False,
+            "reason": f"No iTunes metadata match found for '{query}'",
+            "final_path": None,
+        }
+
+    return {
+        "track_id": track["id"],
+        "query": query,
+        "ok": True,
+        "reason": None,
+        "final_path": final_path,
+    }
+
+
+def _apply_reembed_result(result):
+    """Persist one re-embed outcome to the database."""
+    with get_db_connection() as conn:
+        with conn:
+            if result["ok"]:
+                conn.execute(
+                    "UPDATE tracks SET status = 'completed', file_path = ?, failure_reason = NULL, last_attempt = CURRENT_TIMESTAMP WHERE id = ?",
+                    (result["final_path"], result["track_id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tracks SET status = 'failed', failure_reason = ?, last_attempt = CURRENT_TIMESTAMP WHERE id = ?",
+                    (result["reason"], result["track_id"]),
+                )
+
+
+def reembed_collection(
+    name,
+    is_playlist=False,
+    track_fragments=None,
+    all_tracks=False,
+    dry_run=False,
+    progress_callback=None,
+    threads=1,
+):
+    """Re-fetch iTunes metadata and embed tags into existing audio files.
+
+    Works on any track status (completed, pending, failed) as long as an audio
+    file exists in the collection folder. Uses the artist from each track query,
+    not the collection folder name.
+
+    progress_callback(current, total, query, event) is optional. Events:
+      init, start, success, fail
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import threading
+
+    def _report(current, total, query, event):
+        if progress_callback:
+            progress_callback(current, total, query, event)
+
+    init_db()
+    collection_dir = get_collection_dir(name, is_playlist=is_playlist)
+    if not os.path.isdir(collection_dir):
+        raise FileNotFoundError(f"Collection directory not found: {collection_dir}")
+
+    results = {
+        "embedded": 0,
+        "failed": [],
+        "selected": 0,
+    }
+
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id FROM artists WHERE name = ? AND is_playlist = ?",
+            (name, 1 if is_playlist else 0),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise LookupError(f"Collection '{name}' not found in the database.")
+
+        cursor.execute(
+            "SELECT id, query, title, album, file_path, status FROM tracks WHERE artist_id = ?",
+            (row["id"],),
+        )
+        tracks = cursor.fetchall()
+
+    selected = [
+        track for track in tracks
+        if _tracks_match_selection(track, track_fragments, all_tracks)
+    ]
+    results["selected"] = len(selected)
+    total = len(selected)
+    _report(0, total, "", "init")
+
+    workers = max(1, threads)
+    use_parallel = workers > 1 and not dry_run and total > 1
+
+    if not use_parallel:
+        for index, track in enumerate(selected, 1):
+            _report(index, total, track["query"], "start")
+            outcome = _reembed_one_track(track, collection_dir, dry_run)
+            if outcome["ok"]:
+                results["embedded"] += 1
+                if not dry_run:
+                    _apply_reembed_result(outcome)
+                _report(index, total, outcome["query"], "success")
+            else:
+                results["failed"].append(
+                    {"query": outcome["query"], "reason": outcome["reason"]}
+                )
+                if not dry_run:
+                    _apply_reembed_result(outcome)
+                _report(index, total, outcome["query"], "fail")
+        return results
+
+    progress_lock = threading.Lock()
+    completed = 0
+
+    def _handle_outcome(outcome):
+        nonlocal completed
+        if not dry_run:
+            _apply_reembed_result(outcome)
+        with progress_lock:
+            completed += 1
+            if outcome["ok"]:
+                results["embedded"] += 1
+            else:
+                results["failed"].append(
+                    {"query": outcome["query"], "reason": outcome["reason"]}
+                )
+            _report(completed, total, outcome["query"], "success" if outcome["ok"] else "fail")
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(_reembed_one_track, track, collection_dir, dry_run)
+            for track in selected
+        ]
+        for future in as_completed(futures):
+            _handle_outcome(future.result())
 
     return results

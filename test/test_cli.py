@@ -37,8 +37,13 @@ class TestBuildParser:
     def test_all_subcommands_recognized(self):
         from music_manager.cli import build_parser
         p = build_parser()
-        for cmd in ("sync", "bootstrap", "status", "list", "repair-paths"):
-            args = p.parse_args([cmd] + (["ArtistName"] if cmd != "list" else []))
+        for cmd in ("sync", "bootstrap", "status", "list", "repair-paths", "re-embed"):
+            extra = ["ArtistName"]
+            if cmd == "list":
+                extra = []
+            elif cmd == "re-embed":
+                extra = ["ArtistName", "--all"]
+            args = p.parse_args([cmd] + extra)
             assert args.command == cmd
 
     def test_sync_defaults(self):
@@ -490,3 +495,67 @@ class TestCmdRemoveAndDelete:
         # Verify "Keep" file remains, but "Remove" file is deleted!
         assert song1_m4a.exists()
         assert not song2_m4a.exists()
+
+
+class TestCmdReembed:
+    def test_reembed_parser(self):
+        from music_manager.cli import build_parser
+
+        p = build_parser()
+        args = p.parse_args(["re-embed", "Lana Del Rey", "--all"])
+        assert args.command == "re-embed"
+        assert args.all is True
+        assert args.track is None
+
+        args = p.parse_args(["re-embed", "Lana Del Rey", "--track", "Honeymoon", "Diet Mountain Dew"])
+        assert args.track == ["Honeymoon", "Diet Mountain Dew"]
+
+        args = p.parse_args(["re-embed", "Lana Del Rey", "--all", "--threads", "5"])
+        assert args.threads == 5
+
+    def test_reembed_single_track(self, tmp_path, monkeypatch):
+        music_dir = tmp_path / "music"
+        music_dir.mkdir()
+        db_path = music_dir / "music_manager.db"
+        _init_test_db(db_path, monkeypatch)
+
+        import music_manager.config as cfg
+        import music_manager.database as db_mod
+        monkeypatch.setattr(cfg, "MUSIC_DIR", str(music_dir))
+        monkeypatch.setattr(db_mod, "MUSIC_DIR", str(music_dir))
+
+        artist_dir = music_dir / "artist" / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+        audio = artist_dir / "Diet Mountain Dew.m4a"
+        audio.write_bytes(b"\x00" * 64)
+
+        with db_mod.get_db_connection() as conn:
+            with conn:
+                aid = db_mod.get_or_create_artist(conn, "Lana Del Rey")
+                db_mod.upsert_track(
+                    conn,
+                    aid,
+                    None,
+                    "Lana Del Rey - Diet Mountain Dew",
+                    "Diet Mountain Dew",
+                    "failed",
+                    album="Born to Die",
+                )
+
+        from unittest.mock import patch
+        from music_manager.cli import build_parser, cmd_reembed
+
+        final_path = str(artist_dir / "Diet Mountain Dew.m4a")
+        with patch("music_manager.metadata.embed_m4a_metadata", return_value=(True, final_path)):
+            args = build_parser().parse_args(
+                ["re-embed", "Lana Del Rey", "--track", "Diet Mountain Dew"]
+            )
+            cmd_reembed(args)
+
+        with db_mod.get_db_connection() as conn:
+            row = conn.execute(
+                "SELECT status, file_path, failure_reason FROM tracks"
+            ).fetchone()
+            assert row["status"] == "completed"
+            assert row["file_path"] == final_path
+            assert row["failure_reason"] is None

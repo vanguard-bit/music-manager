@@ -107,6 +107,75 @@ def resolve_canonical_title(itunes_track_name, tracklist_title):
     return itunes_track_name
 
 
+def albums_match(expected_album, candidate_album):
+    expected = normalize_for_match(expected_album)
+    candidate = normalize_for_match(candidate_album)
+    if not expected or not candidate:
+        return False
+    if expected == candidate:
+        return True
+    return expected in candidate or candidate in expected
+
+
+def artists_match(expected_artist, candidate_artist):
+    expected = normalize_for_match(expected_artist)
+    candidate = normalize_for_match(candidate_artist)
+    if not expected or not candidate:
+        return False
+    return expected == candidate or expected in candidate or candidate in expected
+
+
+_SPURIOUS_COLLECTION_MARKERS = (
+    "karaoke",
+    "tribute",
+    "originally performed",
+    "vsq performs",
+    "vitamin string",
+    "backing track",
+    "starstruck backing",
+)
+
+
+def is_spurious_collection(collection_name, track_title=""):
+    if not collection_name:
+        return False
+    collection_lower = collection_name.lower()
+    title_lower = (track_title or "").lower()
+    for marker in _SPURIOUS_COLLECTION_MARKERS:
+        if marker in collection_lower and marker not in title_lower:
+            return True
+    return False
+
+
+def passes_match_quality(expected_artist, tracklist_title, result):
+    if not result:
+        return False
+    if not artists_match(expected_artist, result.get("artistName", "")):
+        return False
+    if is_spurious_collection(result.get("collectionName", ""), tracklist_title):
+        return False
+    return True
+
+
+def _filter_quality_results(expected_artist, tracklist_title, results):
+    return [
+        result for result in results
+        if passes_match_quality(expected_artist, tracklist_title, result)
+    ]
+
+
+def _score_album_collection(candidate, artist, album_name):
+    score = 0
+    if artists_match(artist, candidate.get("artistName", "")):
+        score += 10
+    if albums_match(album_name, candidate.get("collectionName", "")):
+        score += 20
+    if is_spurious_collection(candidate.get("collectionName", "")):
+        score -= 50
+    score += min(candidate.get("trackCount", 0) or 0, 20)
+    return score
+
+
 @lru_cache(maxsize=128)
 def _get_artist_collection_ids(artist):
     """Resolve and cache album collection IDs for an artist (safe from title keyword filtering)."""
@@ -147,11 +216,116 @@ def _resolve_censored_track_fallback(artist, title):
             for r in track_results:
                 if r.get("wrapperType") == "track" and r.get("kind") == "song":
                     track_name = r.get("trackName", "")
-                    if titles_match(title, track_name):
+                    if titles_match(title, track_name) and passes_match_quality(artist, title, r):
                         return r
         except Exception:
             continue
     return None
+
+
+@lru_cache(maxsize=128)
+def _search_album_collections(artist, album):
+    term = f"{artist} {album}".strip()
+    url = "https://itunes.apple.com/search?" + urllib.parse.urlencode(
+        {"term": term, "media": "music", "entity": "album", "limit": 25}
+    )
+    try:
+        return tuple(fetch_json(url).get("results", []))
+    except Exception:
+        return ()
+
+
+@lru_cache(maxsize=256)
+def _get_album_tracks(collection_id):
+    try:
+        col_url = f"https://itunes.apple.com/lookup?id={collection_id}&entity=song"
+        return tuple(fetch_json(col_url).get("results", []))
+    except Exception:
+        return ()
+
+
+@lru_cache(maxsize=512)
+def resolve_track_on_album(artist, album, title):
+    """Resolve a track from a specific album release on iTunes."""
+    if not album:
+        return None
+
+    collections = sorted(
+        _search_album_collections(artist, album),
+        key=lambda candidate: _score_album_collection(candidate, artist, album),
+        reverse=True,
+    )
+
+    for collection in collections:
+        if _score_album_collection(collection, artist, album) < 0:
+            continue
+        if not albums_match(album, collection.get("collectionName", "")):
+            continue
+        collection_id = collection.get("collectionId")
+        if not collection_id:
+            continue
+        for track in _get_album_tracks(collection_id):
+            if track.get("wrapperType") != "track" or track.get("kind") != "song":
+                continue
+            if titles_match(title, track.get("trackName", "")):
+                if passes_match_quality(artist, title, track):
+                    return track
+    return None
+
+
+@lru_cache(maxsize=512)
+def resolve_itunes_metadata(artist, title, album=None):
+    """Prefer album-scoped lookup when album is known, else per-track search."""
+    if album:
+        match = resolve_track_on_album(artist, album, title)
+        if match:
+            return match
+    return search_itunes(artist, title)
+
+
+def clear_metadata_caches():
+    """Clear all iTunes lookup caches (tests, long-running sessions)."""
+    for fn in (
+        _get_artist_collection_ids,
+        _search_album_collections,
+        _get_album_tracks,
+        resolve_track_on_album,
+        resolve_itunes_metadata,
+        search_itunes,
+        _fetch_album_art_cached,
+        _fetch_album_art_by_url,
+    ):
+        fn.cache_clear()
+
+
+@lru_cache(maxsize=128)
+def _fetch_album_art_cached(collection_id, art_url):
+    """Download album art once per iTunes collection ID."""
+    url = art_url.replace("100x100bb", "1200x1200bb")
+    try:
+        return fetch_bytes(url)
+    except Exception:
+        return None
+
+
+@lru_cache(maxsize=256)
+def _fetch_album_art_by_url(art_url):
+    """Fallback art cache keyed by artwork URL when collectionId is missing."""
+    url = art_url.replace("100x100bb", "1200x1200bb")
+    try:
+        return fetch_bytes(url)
+    except Exception:
+        return None
+
+
+def fetch_cover_for_match(match):
+    art_url = match.get("artworkUrl100", "")
+    if not art_url:
+        return None
+    collection_id = match.get("collectionId")
+    if collection_id:
+        return _fetch_album_art_cached(collection_id, art_url)
+    return _fetch_album_art_by_url(art_url)
 
 
 @lru_cache(maxsize=256)
@@ -165,6 +339,8 @@ def search_itunes(artist, title):
         results = fetch_json(url).get("results", [])
     except Exception:
         results = []
+
+    results = _filter_quality_results(artist, title, results)
 
     # 1. First Pass: Try exact normalized match (supporting wildcard censorship)
     for result in results:
@@ -233,25 +409,18 @@ def fetch_synced_lyrics(artist, title, album=None):
     return None
 
 
-def embed_m4a_metadata(m4a_path, artist, title):
+def embed_m4a_metadata(m4a_path, artist, title, album=None):
     if not os.path.exists(m4a_path):
         return False, m4a_path
 
     try:
-        match = search_itunes(artist, title)
+        match = resolve_itunes_metadata(artist, title, album)
     except Exception:
         match = None
     if not match:
         return False, m4a_path
 
-    cover_data = None
-    art_url = match.get("artworkUrl100", "")
-    if art_url:
-        art_url = art_url.replace("100x100bb", "1200x1200bb")
-        try:
-            cover_data = fetch_bytes(art_url)
-        except Exception:
-            cover_data = None
+    cover_data = fetch_cover_for_match(match)
 
     album = match.get("collectionName", "")
     canonical_title = resolve_canonical_title(match["trackName"], title)

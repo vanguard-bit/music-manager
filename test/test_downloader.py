@@ -45,7 +45,7 @@ def test_download_skips_already_completed(mock_env):
     # 2. Born To Die is already completed and exists on disk
     (artist_dir / "Born To Die.m4a").write_bytes(b"audio_bytes")
 
-    # Mock subprocess.run, search_itunes, and embed_m4a_metadata
+    # Mock subprocess.run, resolve_itunes_metadata, and embed_m4a_metadata
     def side_effect_subprocess(cmd, *args, **kwargs):
         # Write the output file for Video Games
         for i, arg in enumerate(cmd):
@@ -68,7 +68,7 @@ def test_download_skips_already_completed(mock_env):
     }
 
     with patch("subprocess.run", side_effect=side_effect_subprocess) as mock_run, \
-         patch("music_manager.downloader.search_itunes", return_value=mock_itunes_result), \
+         patch("music_manager.downloader.resolve_itunes_metadata", return_value=mock_itunes_result), \
          patch("music_manager.downloader.embed_m4a_metadata") as mock_embed:
          
         mock_embed.return_value = (True, str(artist_dir / "Video Games.m4a"))
@@ -117,7 +117,7 @@ def test_pending_tracks_are_downloaded_and_completed(mock_env):
     }
 
     with patch("subprocess.run", side_effect=side_effect_subprocess) as mock_run, \
-         patch("music_manager.downloader.search_itunes", return_value=mock_itunes_result), \
+         patch("music_manager.downloader.resolve_itunes_metadata", return_value=mock_itunes_result), \
          patch("music_manager.downloader.embed_m4a_metadata") as mock_embed:
          
         mock_embed.return_value = (True, str(artist_dir / "Blue Jeans.m4a"))
@@ -161,7 +161,7 @@ def test_download_failures_recorded_in_db(mock_env):
         return proc
 
     with patch("subprocess.run", side_effect=side_effect_subprocess) as mock_run, \
-         patch("music_manager.downloader.search_itunes", return_value=None):
+         patch("music_manager.downloader.resolve_itunes_metadata", return_value=None):
 
         from music_manager.downloader import run_yt_download
         # We expect run_yt_download to return True because it manages the pool of downloads and failure is recorded in DB
