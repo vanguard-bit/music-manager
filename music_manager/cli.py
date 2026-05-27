@@ -282,7 +282,8 @@ def cmd_status(args):
         table.add_row(f"[{color}]{status}[/{color}]", str(cnt), pct)
 
     table.add_section()
-    table.add_row("[bold]Total[/bold]", f"[bold]{total}[/bold]", "100%")
+    comp_pct = (completed_cnt / total) * 100 if total else 0.0
+    table.add_row("[bold]Total[/bold]", f"[bold]{total}[/bold]", f"[bold green]{comp_pct:.1f}% completed[/bold green]")
 
     console.print()
     console.print(table)
@@ -291,7 +292,7 @@ def cmd_status(args):
         comp_pct = (completed_cnt / total) * 100
         bar_width = 30
         filled = int((completed_cnt / total) * bar_width)
-        bar = "[green]█[/green]" * filled + "[dim]█[/dim]" * (bar_width - filled)
+        bar = "[green]█[/green]" * filled + "[dim]░[/dim]" * (bar_width - filled)
         
         console.print(f" [bold]Completion Status:[/bold] {bar} [bold green]{comp_pct:.1f}%[/bold green]")
         console.print(f" [dim]Downloaded: {completed_cnt} | Pending: {pending_cnt} | Failed: {failed_cnt} | Total: {total}[/dim]\n")
