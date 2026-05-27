@@ -29,6 +29,7 @@ Tracklist (CSV / TXT)
    • parse tracks
    • deduplicate
    • check disk (O(1) via filename map)
+   • preserve 'completed' status of existing downloads
    • upsert into DB
    • prune stale rows (sync_delete=True)
         │
@@ -103,6 +104,16 @@ Before triggering yt-dlp, `download_single_track` checks three things in order:
 3. **Expected path** — check the sanitized output path (`{title}.m4a`). Catches partially-downloaded files.
 
 This means it's always safe to re-run `sync`.
+
+### Monotonic bootstrapping (status preservation)
+
+When `bootstrap_artist` scans the disk, it matches tracks based on expected and fuzzy filename patterns. However, after a track is downloaded, embedded, and renamed to its canonical iTunes title (which may differ significantly from the tracklist entry), a simple disk check would fail to find it, risking a downgrade back to `pending`.
+
+To prevent this:
+1. `bootstrap_artist` loads all existing database rows for the artist.
+2. If a track is already marked `completed` in the database and its `file_path` still exists on disk, its status is preserved as `completed` regardless of disk scan results.
+
+This guarantees that bootstrapping is strictly monotonic and never re-schedules successfully completed tracks for download.
 
 ### iTunes search caching
 

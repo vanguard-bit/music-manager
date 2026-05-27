@@ -111,7 +111,7 @@ No arguments or flags.
 
 ## `remove` — Remove tracks from the database
 
-Removes DB rows only — files on disk are **never** deleted.
+Removes the DB row **and** deletes the audio file and its sidecar `.lrc` from disk.
 
 ```
 python main.py remove <artist> (--track TITLE | --failed | --all)
@@ -120,23 +120,27 @@ python main.py remove <artist> (--track TITLE | --failed | --all)
 Exactly one of the three flags is required.
 
 | Flag | Description |
-|------|-------------|
-| `--track TITLE` | Remove tracks whose title **or** query contains `TITLE` (case-insensitive substring match). All matches are removed. |
-| `--failed` | Remove all tracks with `status = 'failed'` for this artist. |
-| `--all` | Remove **all** tracks for this artist. The artist row and all files remain. |
+|------|--------------|
+| `--track TITLE` | Remove tracks whose title **or** query contains `TITLE` (case-insensitive). All matches are removed. Deletes each track's `.m4a` and `.lrc`. |
+| `--failed` | Remove all failed tracks for this artist and delete their files. |
+| `--all` | Remove ALL tracks for this artist, deleting all audio and `.lrc` files. The artist folder itself remains. |
 
 **Examples:**
 
 ```bash
-# Remove one track
+# Remove one track — deletes Feather.m4a + Feather.lrc
 python main.py remove "Sabrina Carpenter" --track "Feather"
+#   − Sabrina Carpenter - Feather
+# ✓ Removed 1 track(s).  1 audio, 1 .lrc deleted.
 
-# Clear all failures so they can be retried
+# Clear all failures and their files so they can be retried
 python main.py remove "Sabrina Carpenter" --failed
+# ✓ Removed 3 failed track(s).  2 audio, 1 .lrc deleted.
 
-# Wipe and re-seed
+# Wipe artist from DB and disk, then re-seed
 python main.py remove "Sabrina Carpenter" --all
 python main.py bootstrap "Sabrina Carpenter"
+# (bootstrap will find no files → everything pending again)
 ```
 
 ---
