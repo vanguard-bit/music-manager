@@ -6,11 +6,12 @@ Argument-parser CLI frontend for Music Manager.
 
 Subcommands
 -----------
-  sync    <name>     True sync: update DB from tracklist, download pending.
-  status  <name>     Show a summary of track statuses for an artist/playlist.
+  sync      <name>   True sync: update DB from tracklist, download pending.
+  status    <name>   Show a summary of track statuses for an artist/playlist.
   list               List all artists and playlists stored in the database.
   bootstrap <name>   Seed the database without downloading.
-  remove  <name>     Remove specific tracks from the database.
+  remove    <name>   Remove specific tracks from the database (files on disk are untouched).
+  delete    <name>   Remove specific tracks from the DB and delete files.
 """
 import argparse
 import sys
@@ -96,55 +97,45 @@ def _delete_files(file_paths: list[str | None]) -> tuple[int, int]:
     return audio_deleted, lrc_deleted
 
 
-def cmd_remove(args):
-    """Remove tracks from the database and delete their files from disk."""
+def _perform_db_removal(artist, is_playlist, failed=False, all_tracks=False, track_query=None):
+    """Removes tracks from the database and returns a tuple (count, file_paths)."""
     from music_manager.database import get_db_connection
-
-    artist = args.artist
-    is_playlist = getattr(args, "playlist", False)
-    coll_type = "playlist" if is_playlist else "artist"
-
+    
+    file_paths = []
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT id FROM artists WHERE name = ? AND is_playlist = ?", (artist, 1 if is_playlist else 0))
         row = cursor.fetchone()
         if not row:
-            console.print(f"[yellow]{coll_type.capitalize()} '{artist}' not found in the database.[/yellow]")
-            return
+            return None, []
         artist_id = row["id"]
 
-        if args.failed:
+        if failed:
             cur = conn.cursor()
             cur.execute(
-                "SELECT file_path FROM tracks WHERE artist_id = ? AND status = 'failed'",
+                "SELECT id, file_path FROM tracks WHERE artist_id = ? AND status = 'failed'",
                 (artist_id,),
             )
-            file_paths = [r["file_path"] for r in cur.fetchall()]
+            rows = cur.fetchall()
+            file_paths = [r["file_path"] for r in rows]
             with conn:
                 conn.execute(
                     "DELETE FROM tracks WHERE artist_id = ? AND status = 'failed'",
                     (artist_id,),
                 )
-            audio_del, lrc_del = _delete_files(file_paths)
-            console.print(
-                f"[bold green]✓ Removed {len(file_paths)} failed track(s) for {coll_type} '{artist}'.[/bold green]  "
-                f"[dim]{audio_del} audio, {lrc_del} .lrc deleted.[/dim]"
-            )
+            return len(rows), file_paths
 
-        elif args.all:
+        elif all_tracks:
             cur = conn.cursor()
-            cur.execute("SELECT file_path FROM tracks WHERE artist_id = ?", (artist_id,))
-            file_paths = [r["file_path"] for r in cur.fetchall()]
+            cur.execute("SELECT id, file_path FROM tracks WHERE artist_id = ?", (artist_id,))
+            rows = cur.fetchall()
+            file_paths = [r["file_path"] for r in rows]
             with conn:
                 conn.execute("DELETE FROM tracks WHERE artist_id = ?", (artist_id,))
-            audio_del, lrc_del = _delete_files(file_paths)
-            console.print(
-                f"[bold green]✓ Removed all {len(file_paths)} track(s) for {coll_type} '{artist}'.[/bold green]  "
-                f"[dim]{audio_del} audio, {lrc_del} .lrc deleted.[/dim]"
-            )
+            return len(rows), file_paths
 
-        elif args.track:
-            query_fragment = args.track.lower()
+        elif track_query:
+            query_fragment = track_query.lower()
             cur = conn.cursor()
             cur.execute(
                 "SELECT id, query, title, file_path FROM tracks WHERE artist_id = ?",
@@ -155,24 +146,71 @@ def cmd_remove(args):
                 if query_fragment in r["title"].lower() or query_fragment in r["query"].lower()
             ]
             if not matches:
-                console.print(f"[yellow]No tracks matching '{args.track}' found for {coll_type} '{artist}'.[/yellow]")
-                return
+                return 0, []
             file_paths = [r["file_path"] for r in matches]
             with conn:
                 conn.executemany(
                     "DELETE FROM tracks WHERE id = ?",
                     [(r["id"],) for r in matches],
                 )
-            audio_del, lrc_del = _delete_files(file_paths)
-            for r in matches:
-                console.print(f"  [red]−[/red] {r['query']}")
-            console.print(
-                f"[bold green]✓ Removed {len(matches)} track(s).[/bold green]  "
-                f"[dim]{audio_del} audio, {lrc_del} .lrc deleted.[/dim]"
-            )
+            return len(matches), file_paths
 
-        else:
-            console.print("[yellow]Specify --track, --failed, or --all.[/yellow]")
+    return 0, []
+
+
+def cmd_remove(args):
+    """Remove tracks from the database (files on disk are untouched)."""
+    artist = args.artist
+    is_playlist = getattr(args, "playlist", False)
+    coll_type = "playlist" if is_playlist else "artist"
+
+    count, file_paths = _perform_db_removal(
+        artist,
+        is_playlist,
+        failed=args.failed,
+        all_tracks=args.all,
+        track_query=args.track,
+    )
+    if count is None:
+        console.print(f"[yellow]{coll_type.capitalize()} '{artist}' not found in the database.[/yellow]")
+        return
+        
+    if count == 0 and args.track:
+        console.print(f"[yellow]No tracks matching '{args.track}' found for {coll_type} '{artist}'.[/yellow]")
+        return
+
+    console.print(
+        f"[bold green]✓ Removed {count} track(s) for {coll_type} '{artist}' from the database.[/bold green]  "
+        f"[dim]Files on disk are untouched.[/dim]"
+    )
+
+
+def cmd_delete(args):
+    """Remove tracks from the database AND delete their files from disk."""
+    artist = args.artist
+    is_playlist = getattr(args, "playlist", False)
+    coll_type = "playlist" if is_playlist else "artist"
+
+    count, file_paths = _perform_db_removal(
+        artist,
+        is_playlist,
+        failed=args.failed,
+        all_tracks=args.all,
+        track_query=args.track,
+    )
+    if count is None:
+        console.print(f"[yellow]{coll_type.capitalize()} '{artist}' not found in the database.[/yellow]")
+        return
+        
+    if count == 0 and args.track:
+        console.print(f"[yellow]No tracks matching '{args.track}' found for {coll_type} '{artist}'.[/yellow]")
+        return
+
+    audio_del, lrc_del = _delete_files(file_paths)
+    console.print(
+        f"[bold green]✓ Deleted {count} track(s) for {coll_type} '{artist}' from the database and disk.[/bold green]  "
+        f"[dim]{audio_del} audio, {lrc_del} .lrc deleted.[/dim]"
+    )
 
 
 def cmd_status(args):
@@ -423,18 +461,38 @@ def build_parser():
     p_list.set_defaults(func=cmd_list)
 
     # remove
-    p_remove = subparsers.add_parser("remove", help="Remove tracks from the database.")
+    p_remove = subparsers.add_parser(
+        "remove",
+        help="Remove tracks from the database (files on disk are untouched).",
+    )
     p_remove.add_argument("artist", help="Artist or playlist name.").completer = artist_completer
     p_remove.add_argument("-p", "--playlist", action="store_true",
                         help="Target a playlist instead of an artist.")
     grp = p_remove.add_mutually_exclusive_group(required=True)
     grp.add_argument("--track", metavar="TITLE",
-                     help="Remove tracks whose title/query contains TITLE (case-insensitive).")
+                     help="Remove tracks whose title/query contains TITLE (case-insensitive) from the DB (files on disk are untouched).")
     grp.add_argument("--failed", action="store_true",
-                     help="Remove all failed tracks.")
+                     help="Remove all failed tracks from the DB (files on disk are untouched).")
     grp.add_argument("--all", action="store_true",
                      help="Remove ALL tracks for this artist/playlist from the DB (files on disk are untouched).")
     p_remove.set_defaults(func=cmd_remove)
+
+    # delete
+    p_delete = subparsers.add_parser(
+        "delete",
+        help="Remove tracks from the database AND delete their files from disk.",
+    )
+    p_delete.add_argument("artist", help="Artist or playlist name.").completer = artist_completer
+    p_delete.add_argument("-p", "--playlist", action="store_true",
+                        help="Target a playlist instead of an artist.")
+    grp_del = p_delete.add_mutually_exclusive_group(required=True)
+    grp_del.add_argument("--track", metavar="TITLE",
+                     help="Delete tracks whose title/query contains TITLE (case-insensitive), removing files and database entries.")
+    grp_del.add_argument("--failed", action="store_true",
+                     help="Delete all failed tracks, removing files and database entries.")
+    grp_del.add_argument("--all", action="store_true",
+                     help="Delete ALL tracks for this artist/playlist, removing files and database entries.")
+    p_delete.set_defaults(func=cmd_delete)
 
     return parser
 

@@ -62,6 +62,30 @@ class TestBuildParser:
         args = build_parser().parse_args(["status", "Test Artist", "--show-failed"])
         assert args.show_failed is True
 
+    def test_remove_and_delete_parsing(self):
+        from music_manager.cli import build_parser
+        p = build_parser()
+        
+        # Test remove command options
+        args = p.parse_args(["remove", "ArtistName", "--failed"])
+        assert args.command == "remove"
+        assert args.artist == "ArtistName"
+        assert args.failed is True
+        
+        args = p.parse_args(["remove", "ArtistName", "--track", "Feather", "-p"])
+        assert args.playlist is True
+        assert args.track == "Feather"
+        
+        # Test delete command options
+        args = p.parse_args(["delete", "ArtistName", "--all"])
+        assert args.command == "delete"
+        assert args.artist == "ArtistName"
+        assert args.all is True
+        
+        args = p.parse_args(["delete", "ArtistName", "--track", "Feather", "-p"])
+        assert args.playlist is True
+        assert args.track == "Feather"
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # cmd_list
@@ -194,3 +218,241 @@ class TestGetAllArtistStats:
         assert r["pending"] == 1
         assert r["failed"] == 1
         assert r["total"] == 4
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# cmd_remove and cmd_delete tests
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestCmdRemoveAndDelete:
+    def test_remove_leaves_files_untouched(self, tmp_path, monkeypatch):
+        import os
+        _init_test_db(tmp_path / "music_manager.db", monkeypatch)
+        import music_manager.database as db_mod
+        
+        # Create physical files on disk
+        song_dir = tmp_path / "Born Artist"
+        song_dir.mkdir()
+        m4a_file = song_dir / "Born To Die.m4a"
+        lrc_file = song_dir / "Born To Die.lrc"
+        m4a_file.write_text("dummy audio content")
+        lrc_file.write_text("dummy lyrics content")
+        
+        # Populate database entry
+        with db_mod.get_db_connection() as conn:
+            with conn:
+                aid = db_mod.get_or_create_artist(conn, "Born Artist")
+                db_mod.upsert_track(
+                    conn,
+                    aid,
+                    "spotify:uri:borntodie",
+                    "Born Artist - Born To Die",
+                    "Born To Die",
+                    "completed",
+                    file_path=str(m4a_file)
+                )
+
+        from music_manager.cli import build_parser, cmd_remove
+        
+        # Verify both files are on disk and 1 track in DB
+        assert m4a_file.exists()
+        assert lrc_file.exists()
+        with db_mod.get_db_connection() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 1
+            
+        # Run remove command with --all
+        args = build_parser().parse_args(["remove", "Born Artist", "--all"])
+        cmd_remove(args)
+        
+        # Verify track is removed from DB
+        with db_mod.get_db_connection() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 0
+            
+        # Verify physical files STILL exist!
+        assert m4a_file.exists()
+        assert lrc_file.exists()
+
+    def test_delete_purges_files_and_db(self, tmp_path, monkeypatch):
+        import os
+        _init_test_db(tmp_path / "music_manager.db", monkeypatch)
+        import music_manager.database as db_mod
+        
+        # Create physical files on disk
+        song_dir = tmp_path / "Born Artist"
+        song_dir.mkdir()
+        m4a_file = song_dir / "Born To Die.m4a"
+        lrc_file = song_dir / "Born To Die.lrc"
+        m4a_file.write_text("dummy audio content")
+        lrc_file.write_text("dummy lyrics content")
+        
+        # Populate database entry
+        with db_mod.get_db_connection() as conn:
+            with conn:
+                aid = db_mod.get_or_create_artist(conn, "Born Artist")
+                db_mod.upsert_track(
+                    conn,
+                    aid,
+                    "spotify:uri:borntodie",
+                    "Born Artist - Born To Die",
+                    "Born To Die",
+                    "completed",
+                    file_path=str(m4a_file)
+                )
+
+        from music_manager.cli import build_parser, cmd_delete
+        
+        # Verify both files are on disk and 1 track in DB
+        assert m4a_file.exists()
+        assert lrc_file.exists()
+        
+        # Run delete command with --all
+        args = build_parser().parse_args(["delete", "Born Artist", "--all"])
+        cmd_delete(args)
+        
+        # Verify track is removed from DB
+        with db_mod.get_db_connection() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 0
+            
+        # Verify physical files are DELETED!
+        assert not m4a_file.exists()
+        assert not lrc_file.exists()
+
+    def test_remove_failed_leaves_files_untouched(self, tmp_path, monkeypatch):
+        import os
+        _init_test_db(tmp_path / "music_manager.db", monkeypatch)
+        import music_manager.database as db_mod
+        
+        song_dir = tmp_path / "Failed Artist"
+        song_dir.mkdir()
+        failed_m4a = song_dir / "Failed Song.m4a"
+        failed_lrc = song_dir / "Failed Song.lrc"
+        failed_m4a.write_text("partial download")
+        failed_lrc.write_text("partial lyrics")
+        
+        with db_mod.get_db_connection() as conn:
+            with conn:
+                aid = db_mod.get_or_create_artist(conn, "Failed Artist")
+                db_mod.upsert_track(
+                    conn,
+                    aid,
+                    "spotify:uri:failed",
+                    "Failed Artist - Failed Song",
+                    "Failed Song",
+                    "failed",
+                    file_path=str(failed_m4a)
+                )
+
+        from music_manager.cli import build_parser, cmd_remove
+        
+        args = build_parser().parse_args(["remove", "Failed Artist", "--failed"])
+        cmd_remove(args)
+        
+        # Verify DB entry gone
+        with db_mod.get_db_connection() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM tracks WHERE status = 'failed'").fetchone()[0] == 0
+            
+        # Verify files STILL exist
+        assert failed_m4a.exists()
+        assert failed_lrc.exists()
+
+    def test_delete_failed_purges_files(self, tmp_path, monkeypatch):
+        import os
+        _init_test_db(tmp_path / "music_manager.db", monkeypatch)
+        import music_manager.database as db_mod
+        
+        song_dir = tmp_path / "Failed Artist"
+        song_dir.mkdir()
+        failed_m4a = song_dir / "Failed Song.m4a"
+        failed_lrc = song_dir / "Failed Song.lrc"
+        failed_m4a.write_text("partial download")
+        failed_lrc.write_text("partial lyrics")
+        
+        with db_mod.get_db_connection() as conn:
+            with conn:
+                aid = db_mod.get_or_create_artist(conn, "Failed Artist")
+                db_mod.upsert_track(
+                    conn,
+                    aid,
+                    "spotify:uri:failed",
+                    "Failed Artist - Failed Song",
+                    "Failed Song",
+                    "failed",
+                    file_path=str(failed_m4a)
+                )
+
+        from music_manager.cli import build_parser, cmd_delete
+        
+        args = build_parser().parse_args(["delete", "Failed Artist", "--failed"])
+        cmd_delete(args)
+        
+        # Verify DB entry gone
+        with db_mod.get_db_connection() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM tracks WHERE status = 'failed'").fetchone()[0] == 0
+            
+        # Verify files are deleted
+        assert not failed_m4a.exists()
+        assert not failed_lrc.exists()
+
+    def test_remove_track_leaves_other_files_untouched(self, tmp_path, monkeypatch):
+        import os
+        _init_test_db(tmp_path / "music_manager.db", monkeypatch)
+        import music_manager.database as db_mod
+        
+        song_dir = tmp_path / "Mix Artist"
+        song_dir.mkdir()
+        song1_m4a = song_dir / "Keep.m4a"
+        song2_m4a = song_dir / "Remove.m4a"
+        song1_m4a.write_text("audio 1")
+        song2_m4a.write_text("audio 2")
+        
+        with db_mod.get_db_connection() as conn:
+            with conn:
+                aid = db_mod.get_or_create_artist(conn, "Mix Artist")
+                db_mod.upsert_track(conn, aid, "uri:keep", "Mix Artist - Keep", "Keep", "completed", file_path=str(song1_m4a))
+                db_mod.upsert_track(conn, aid, "uri:remove", "Mix Artist - Remove", "Remove", "completed", file_path=str(song2_m4a))
+
+        from music_manager.cli import build_parser, cmd_remove
+        
+        args = build_parser().parse_args(["remove", "Mix Artist", "--track", "remove"])
+        cmd_remove(args)
+        
+        with db_mod.get_db_connection() as conn:
+            rows = conn.execute("SELECT title FROM tracks").fetchall()
+            assert len(rows) == 1
+            assert rows[0]["title"] == "Keep"
+            
+        # Verify BOTH files still exist on disk!
+        assert song1_m4a.exists()
+        assert song2_m4a.exists()
+
+    def test_delete_track_purges_from_disk(self, tmp_path, monkeypatch):
+        import os
+        _init_test_db(tmp_path / "music_manager.db", monkeypatch)
+        import music_manager.database as db_mod
+        
+        song_dir = tmp_path / "Mix Artist"
+        song_dir.mkdir()
+        song1_m4a = song_dir / "Keep.m4a"
+        song2_m4a = song_dir / "Remove.m4a"
+        song1_m4a.write_text("audio 1")
+        song2_m4a.write_text("audio 2")
+        
+        with db_mod.get_db_connection() as conn:
+            with conn:
+                aid = db_mod.get_or_create_artist(conn, "Mix Artist")
+                db_mod.upsert_track(conn, aid, "uri:keep", "Mix Artist - Keep", "Keep", "completed", file_path=str(song1_m4a))
+                db_mod.upsert_track(conn, aid, "uri:remove", "Mix Artist - Remove", "Remove", "completed", file_path=str(song2_m4a))
+
+        from music_manager.cli import build_parser, cmd_delete
+        
+        args = build_parser().parse_args(["delete", "Mix Artist", "--track", "remove"])
+        cmd_delete(args)
+        
+        with db_mod.get_db_connection() as conn:
+            rows = conn.execute("SELECT title FROM tracks").fetchall()
+            assert len(rows) == 1
+            assert rows[0]["title"] == "Keep"
+            
+        # Verify "Keep" file remains, but "Remove" file is deleted!
+        assert song1_m4a.exists()
+        assert not song2_m4a.exists()

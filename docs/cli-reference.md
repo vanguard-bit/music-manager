@@ -121,9 +121,9 @@ No arguments or flags.
 
 ---
 
-## `remove` — Remove tracks from the database
+## `remove` — Remove tracks from the database (safe)
 
-Removes the DB row **and** deletes the audio file and its sidecar `.lrc` from disk.
+Removes track records from the SQLite database. **Physical files on disk are left completely untouched.**
 
 ```
 python main.py remove <name> [-p] (--track TITLE | --failed | --all)
@@ -134,21 +134,53 @@ Exactly one of the three flags (`--track`, `--failed`, or `--all`) is required.
 | Flag / Option | Description |
 |---------------|-------------|
 | `-p`, `--playlist` | Target a playlist instead of an artist |
-| `--track TITLE` | Remove tracks whose title **or** query contains `TITLE` (case-insensitive). All matches are removed. Deletes each track's `.m4a` and `.lrc`. |
-| `--failed` | Remove all failed tracks for this artist/playlist and delete their files. |
-| `--all` | Remove ALL tracks for this artist/playlist, deleting all audio and `.lrc` files. The collection folder itself remains. |
+| `--track TITLE` | Remove tracks whose title **or** query contains `TITLE` (case-insensitive) from the DB. Files on disk are untouched. |
+| `--failed` | Remove all failed tracks for this artist/playlist from the DB. Files on disk are untouched. |
+| `--all` | Remove ALL tracks for this artist/playlist from the DB. Files on disk are untouched. |
 
 **Examples:**
 
 ```bash
-# Remove one track from a playlist
+# Remove one track record from a playlist in the DB
 python main.py remove "Chill Hits" --playlist --track "Feather"
 
-# Clear all failures for an artist
+# Clear failed track entries for an artist in the DB
 python main.py remove "Sabrina Carpenter" --failed
 
-# Wipe artist from DB and disk
+# Clear all track entries for an artist in the DB
 python main.py remove "Sabrina Carpenter" --all
+```
+
+---
+
+## `delete` — Delete tracks from database AND disk (destructive)
+
+Removes track records from the SQLite database **and** physically deletes their `.m4a` audio files and sidecar `.lrc` lyrics files from disk.
+
+```
+python main.py delete <name> [-p] (--track TITLE | --failed | --all)
+```
+
+Exactly one of the three flags (`--track`, `--failed`, or `--all`) is required.
+
+| Flag / Option | Description |
+|---------------|-------------|
+| `-p`, `--playlist` | Target a playlist instead of an artist |
+| `--track TITLE` | Delete tracks whose title **or** query contains `TITLE` (case-insensitive). Removes both DB entries and physical files on disk. |
+| `--failed` | Delete all failed tracks for this artist/playlist, removing partial files from disk and cleaning DB entries. |
+| `--all` | Delete ALL tracks for this artist/playlist, purging all audio/lyrics files from disk. The collection folder itself remains. |
+
+**Examples:**
+
+```bash
+# Delete a specific track from disk and database
+python main.py delete "Chill Hits" --playlist --track "Feather"
+
+# Purge failed files and database tracks for an artist
+python main.py delete "Sabrina Carpenter" --failed
+
+# Wipe all tracks for an artist from DB and disk
+python main.py delete "Sabrina Carpenter" --all
 ```
 
 ---

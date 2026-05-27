@@ -96,36 +96,45 @@ Files already on disk are **never re-downloaded** — the DB and filesystem are 
 
 ---
 
-## 4. Removing tracks
+## 4. Removing & deleting tracks
 
-**Goal:** Remove specific tracks from the database **and** delete their files from disk.
+We provide two distinct subcommands for cleaning up:
+- **`remove`**: Removes track records from the database, leaving all physical files on disk completely untouched.
+- **`delete`**: Removes track records from the database AND physically deletes their `.m4a` and sidecar `.lrc` files from disk.
 
-All three `remove` modes delete the `.m4a` audio file and its sidecar `.lrc` from disk, in addition to removing the DB row.
-
-### Remove a specific track (fuzzy title match)
+### Safe database-only removal (`remove`)
 
 ```bash
+# Remove track records from DB (files untouched)
 python main.py remove "Sabrina Carpenter" --track "Feather"
+# ✓ Removed 1 track(s) for artist 'Sabrina Carpenter' from the database.  Files on disk are untouched.
+```
+
+### Destructive database and disk deletion (`delete`)
+
+```bash
+# Delete a specific track from disk and DB
+python main.py delete "Sabrina Carpenter" --track "Feather"
 #   − Sabrina Carpenter - Feather
-# ✓ Removed 1 track(s).  1 audio, 1 .lrc deleted.
+# ✓ Deleted 1 track(s) for artist 'Sabrina Carpenter' from the database and disk.  1 audio, 1 .lrc deleted.
 ```
 
-The match is **case-insensitive** and checks both the title and the full query string. If multiple tracks match, all are removed — use a specific enough fragment.
+The match is **case-insensitive** and checks both the title and the full query string. If multiple tracks match, all are deleted/removed — use a specific enough fragment.
 
-### Remove all failed tracks
+### Purging failed tracks (`delete`)
 
 ```bash
-python main.py remove "Sabrina Carpenter" --failed
-# ✓ Removed 3 failed track(s).  2 audio, 1 .lrc deleted.
+python main.py delete "Sabrina Carpenter" --failed
+# ✓ Deleted 3 track(s) for artist 'Sabrina Carpenter' from the database and disk.  2 audio, 1 .lrc deleted.
 ```
 
-Useful after fixing a cookie issue — clears the failed tracks and their partial files, then run `sync` to retry.
+Useful after fixing a cookie issue — deletes any failed partial files and DB entries, ready for a fresh sync.
 
-### Remove all tracks for an artist
+### Resetting all tracks (`delete`)
 
 ```bash
-python main.py remove "Sabrina Carpenter" --all
-# ✓ Removed all 42 track(s).  42 audio, 38 .lrc deleted.
+python main.py delete "Sabrina Carpenter" --all
+# ✓ Deleted 42 track(s) for artist 'Sabrina Carpenter' from the database and disk.  42 audio, 38 .lrc deleted.
 ```
 
 Deletes everything from the DB **and** from disk. The artist folder itself remains. Run `bootstrap` afterwards to re-seed.
@@ -183,8 +192,8 @@ A track ends up as `failed` when yt-dlp exits non-zero or metadata embedding fai
 **Retry all failed tracks:**
 
 ```bash
-# 1. Remove failed tracks (also deletes any partial files from disk)
-python main.py remove "Sabrina Carpenter" --failed
+# 1. Delete failed tracks (deletes partial files from disk and removes DB entries)
+python main.py delete "Sabrina Carpenter" --failed
 
 # 2. Re-sync — bootstrap re-seeds them from the CSV as pending, then downloads
 python main.py sync "Sabrina Carpenter" --cookies-from-browser firefox
@@ -246,8 +255,8 @@ The cookie file path is `COOKIES_PATH` in config — defaults to `songs/ytcookie
 **Full reset** — wipe the DB entry and all files, then re-seed:
 
 ```bash
-python main.py remove "Sabrina Carpenter" --all
-# ✓ Removed all 42 track(s).  42 audio, 38 .lrc deleted.
+python main.py delete "Sabrina Carpenter" --all
+# ✓ Deleted 42 track(s) for artist 'Sabrina Carpenter' from the database and disk.  42 audio, 38 .lrc deleted.
 
 python main.py bootstrap "Sabrina Carpenter"
 # ✓ Bootstrap complete.  42 tracks upserted, 0 removed.

@@ -8,7 +8,7 @@ A local music library tool that downloads tracks from YouTube, embeds iTunes met
 
 - **Playlists & Space-saving Deduplication** — support custom playlists under `MUSIC_DIR/playlist/<Playlist Name>`. Sync them like regular artists using the `--playlist` (`-p`) flag. Uses an **in-memory database-driven cache** to automatically **hardlink** duplicate tracks across artists and playlists, taking zero additional disk space and linking in under a microsecond!
 - **True sync** — reads your tracklist (CSV or TXT), adds new tracks to the DB, deletes tracks you removed from the tracklist (deleting both their database rows and physical `.m4a`/`.lrc` files from disk), then downloads what's pending.
-- **Clean removal** — `remove` deletes tracks from the DB and purges the `.m4a` and `.lrc` files from disk in one command.
+- **Safe removal & Purging** — `remove` deletes tracks from the SQLite DB leaving physical files untouched. `delete` removes entries from the DB AND physically purges the associated `.m4a` and `.lrc` files from disk in one command.
 - **iTunes metadata embedding** — artwork, title, artist, album, genre, release date, track/disc numbers, explicit flag, all written into the M4A tags.
 - **Synced lyrics** — fetches timestamped `.lrc` lyrics from LRCLIB and embeds them alongside each track.
 - **Duplicate prevention** — checks the SQLite DB and filesystem before starting any download; never re-downloads a completed track. Tracks renamed to their iTunes canonical title after embedding are correctly preserved as completed on subsequent syncs.
