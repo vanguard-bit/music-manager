@@ -233,6 +233,19 @@ def bootstrap_artist(artist_name, sync_delete=False):
                     )
                     removed = len(stale_ids)
 
+            # ── Load existing completed rows (keyed by query) ───────────────
+            # Used below to prevent downgrading tracks that were already
+            # embedded and renamed to a canonical iTunes title that no longer
+            # matches the expected filename derived from the tracklist entry.
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT query, status, file_path FROM tracks WHERE artist_id = ?",
+                (artist_id,),
+            )
+            existing_rows = {
+                row["query"]: dict(row) for row in cursor.fetchall()
+            }
+
             # ── Upsert current tracklist ────────────────────────────────────
             for track in tracks:
                 artist, title = parse_track_query(track)
@@ -255,6 +268,25 @@ def bootstrap_artist(artist_name, sync_delete=False):
                                 status = "completed"
                                 file_path = os.path.join(artist_dir, f_original)
                                 break
+
+                # ── Key safety: never downgrade a completed track ───────────
+                # If disk detection failed (status still "pending") but the DB
+                # already records this track as completed with a file that
+                # physically exists, keep it completed.  This handles tracks
+                # that were renamed to a canonical iTunes title after embedding
+                # (e.g. tracklist says "West Coast", iTunes name is
+                # "West Coast - The GRADES Icon Mix"), so the expected filename
+                # no longer matches anything in files_lower_map.
+                if status == "pending":
+                    existing = existing_rows.get(track)
+                    if (
+                        existing
+                        and existing["status"] == "completed"
+                        and existing["file_path"]
+                        and os.path.exists(existing["file_path"])
+                    ):
+                        status = "completed"
+                        file_path = existing["file_path"]
 
                 upsert_track(conn, artist_id, None, track, title, status, file_path)
 
