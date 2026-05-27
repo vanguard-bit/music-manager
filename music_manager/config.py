@@ -1,12 +1,15 @@
 import os
 from dotenv import load_dotenv
 
-MUSIC_DIR = "/mnt/hdd/music"
-DB_PATH = os.path.join(MUSIC_DIR, "music_manager.db")
-COOKIES_PATH = "/mnt/hdd/songs/spotify-dl/songs/ytcookies.txt"
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# Ensure base directories exist
-os.makedirs(MUSIC_DIR, exist_ok=True)
+MUSIC_DIR = os.getenv("MUSIC_DIR", "/mnt/hdd/music")
+DB_PATH = os.getenv("DB_PATH", os.path.join(MUSIC_DIR, "music_manager.db"))
+COOKIES_PATH = os.getenv("COOKIES_PATH", os.path.join(PROJECT_ROOT, "songs", "ytcookies.txt"))
+
+def setup_directories():
+    os.makedirs(MUSIC_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(COOKIES_PATH), exist_ok=True)
 
 def load_spotify_credentials(env_path=".env"):
     if os.path.exists(env_path):
@@ -15,3 +18,4 @@ def load_spotify_credentials(env_path=".env"):
         "client_id": os.getenv("SPOTIFY_CLIENT_ID"),
         "client_secret": os.getenv("SPOTIFY_CLIENT_SECRET"),
     }
+
