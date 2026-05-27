@@ -54,17 +54,38 @@ def normalize_for_match(text):
     if not text:
         return ""
     text = text.lower()
-    # Normalize censored 'fucking' (e.g. f*****g, f***ing, f**king) to fucking
-    text = re.sub(r"\bf[u\*ckin]+g\b", "fucking", text)
-    # Replace curly typographic quotes/apostrophes with straight ones
     text = text.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
-    # Replace special dashes with simple hyphen
     text = text.replace("—", "-").replace("–", "-")
-    # Normalize multiple spaces/newlines
     text = " ".join(text.split())
-    # Strip non-alphanumeric/spaces for ultimate clean match
-    text = re.sub(r"[^\w\s]", "", text)
+    # Keep alphanumeric characters, spaces, and asterisks (important for censorship pattern matches)
+    text = re.sub(r"[^\w\s\*]", "", text)
     return text.strip()
+
+
+def titles_match(raw_title1, raw_title2):
+    t1 = normalize_for_match(raw_title1)
+    t2 = normalize_for_match(raw_title2)
+    
+    words1 = t1.split()
+    words2 = t2.split()
+    if len(words1) != len(words2):
+        return False
+        
+    for w1, w2 in zip(words1, words2):
+        if w1 == w2:
+            continue
+        if "*" in w1 or "*" in w2:
+            censored_word = w1 if "*" in w1 else w2
+            uncensored_word = w2 if "*" in w1 else w1
+            
+            cleaned_cw = re.sub(r"\*+", "*", censored_word)
+            pattern_str = "^" + re.escape(cleaned_cw).replace("\\*", "[a-z\\*]*") + "$"
+            if not re.match(pattern_str, uncensored_word):
+                return False
+        else:
+            if w1 != w2:
+                return False
+    return True
 
 
 @lru_cache(maxsize=256)
@@ -77,15 +98,14 @@ def search_itunes(artist, title):
     if not results:
         return None
 
-    title_norm = normalize_for_match(title)
-    
-    # 1. First Pass: Try exact normalized match
+    # 1. First Pass: Try exact normalized match (supporting wildcard censorship)
     for result in results:
-        track_name_norm = normalize_for_match(result.get("trackName", ""))
-        if track_name_norm == title_norm:
+        track_name = result.get("trackName", "")
+        if titles_match(title, track_name):
             return result
 
     # 2. Second Pass: Try substring match of normalized titles (excluding remixes)
+    title_norm = normalize_for_match(title)
     for result in results:
         track_name = result.get("trackName", "")
         track_name_norm = normalize_for_match(track_name)
@@ -96,7 +116,8 @@ def search_itunes(artist, title):
 
     # 3. Third Pass: Substring match including remixes
     for result in results:
-        track_name_norm = normalize_for_match(result.get("trackName", ""))
+        track_name = result.get("trackName", "")
+        track_name_norm = normalize_for_match(track_name)
         if title_norm in track_name_norm or track_name_norm in title_norm:
             return result
 
