@@ -69,8 +69,29 @@ def cmd_bootstrap(args):
         sys.exit(1)
 
 
+def _delete_files(file_paths: list[str | None]) -> tuple[int, int]:
+    """Delete .m4a files and their sidecar .lrc files from disk.
+
+    Returns (audio_deleted, lrc_deleted) counts.
+    """
+    import os
+    audio_deleted = 0
+    lrc_deleted = 0
+    for fp in file_paths:
+        if not fp:
+            continue
+        if os.path.exists(fp):
+            os.remove(fp)
+            audio_deleted += 1
+        lrc = os.path.splitext(fp)[0] + ".lrc"
+        if os.path.exists(lrc):
+            os.remove(lrc)
+            lrc_deleted += 1
+    return audio_deleted, lrc_deleted
+
+
 def cmd_remove(args):
-    """Remove tracks from the database for an artist."""
+    """Remove tracks from the database and delete their files from disk."""
     from music_manager.database import get_db_connection
 
     artist = args.artist
@@ -85,32 +106,40 @@ def cmd_remove(args):
         artist_id = row["id"]
 
         if args.failed:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT file_path FROM tracks WHERE artist_id = ? AND status = 'failed'",
+                (artist_id,),
+            )
+            file_paths = [r["file_path"] for r in cur.fetchall()]
             with conn:
-                cur = conn.cursor()
-                cur.execute(
-                    "SELECT COUNT(*) AS cnt FROM tracks WHERE artist_id = ? AND status = 'failed'",
-                    (artist_id,),
-                )
-                cnt = cur.fetchone()["cnt"]
                 conn.execute(
                     "DELETE FROM tracks WHERE artist_id = ? AND status = 'failed'",
                     (artist_id,),
                 )
-            console.print(f"[bold green]✓ Removed {cnt} failed track(s) for '{artist}'.[/bold green]")
+            audio_del, lrc_del = _delete_files(file_paths)
+            console.print(
+                f"[bold green]✓ Removed {len(file_paths)} failed track(s) for '{artist}'.[/bold green]  "
+                f"[dim]{audio_del} audio, {lrc_del} .lrc deleted.[/dim]"
+            )
 
         elif args.all:
+            cur = conn.cursor()
+            cur.execute("SELECT file_path FROM tracks WHERE artist_id = ?", (artist_id,))
+            file_paths = [r["file_path"] for r in cur.fetchall()]
             with conn:
-                cur = conn.cursor()
-                cur.execute("SELECT COUNT(*) AS cnt FROM tracks WHERE artist_id = ?", (artist_id,))
-                cnt = cur.fetchone()["cnt"]
                 conn.execute("DELETE FROM tracks WHERE artist_id = ?", (artist_id,))
-            console.print(f"[bold green]✓ Removed all {cnt} track(s) for '{artist}'.[/bold green]")
+            audio_del, lrc_del = _delete_files(file_paths)
+            console.print(
+                f"[bold green]✓ Removed all {len(file_paths)} track(s) for '{artist}'.[/bold green]  "
+                f"[dim]{audio_del} audio, {lrc_del} .lrc deleted.[/dim]"
+            )
 
         elif args.track:
             query_fragment = args.track.lower()
             cur = conn.cursor()
             cur.execute(
-                "SELECT id, query, title FROM tracks WHERE artist_id = ?",
+                "SELECT id, query, title, file_path FROM tracks WHERE artist_id = ?",
                 (artist_id,),
             )
             matches = [
@@ -120,14 +149,19 @@ def cmd_remove(args):
             if not matches:
                 console.print(f"[yellow]No tracks matching '{args.track}' found for '{artist}'.[/yellow]")
                 return
+            file_paths = [r["file_path"] for r in matches]
             with conn:
                 conn.executemany(
                     "DELETE FROM tracks WHERE id = ?",
                     [(r["id"],) for r in matches],
                 )
+            audio_del, lrc_del = _delete_files(file_paths)
             for r in matches:
                 console.print(f"  [red]−[/red] {r['query']}")
-            console.print(f"[bold green]✓ Removed {len(matches)} track(s).[/bold green]")
+            console.print(
+                f"[bold green]✓ Removed {len(matches)} track(s).[/bold green]  "
+                f"[dim]{audio_del} audio, {lrc_del} .lrc deleted.[/dim]"
+            )
 
         else:
             console.print("[yellow]Specify --track, --failed, or --all.[/yellow]")
