@@ -377,6 +377,7 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
             }
 
             # ── Upsert current tracklist ────────────────────────────────────
+            matched_files = set()
             for entry in tracks:
                 if isinstance(entry, str):
                     artist, title = parse_track_query(entry)
@@ -395,17 +396,25 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
                 status = "pending"
 
                 # Fast O(1) checks on cached file names
-                if expected_name.lower() in files_lower_map:
+                expected_key = expected_name.lower()
+                expected_full_path = os.path.join(artist_dir, files_lower_map[expected_key]) if expected_key in files_lower_map else None
+
+                if expected_full_path and expected_full_path not in matched_files:
                     status = "completed"
-                    file_path = os.path.join(artist_dir, files_lower_map[expected_name.lower()])
+                    file_path = expected_full_path
+                    matched_files.add(expected_full_path)
                 else:
                     sanitized_title = sanitize_filename(title).lower()
                     # Ignore generic fallback "track" to avoid false matches
                     if sanitized_title != "track":
                         for f_lower, f_original in files_lower_map.items():
+                            candidate_path = os.path.join(artist_dir, f_original)
+                            if candidate_path in matched_files:
+                                continue
                             if f_lower.endswith(".m4a") and sanitized_title in f_lower:
                                 status = "completed"
-                                file_path = os.path.join(artist_dir, f_original)
+                                file_path = candidate_path
+                                matched_files.add(candidate_path)
                                 break
 
                 # ── Key safety: never downgrade a completed track ───────────
@@ -423,9 +432,11 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
                         and existing["status"] == "completed"
                         and existing["file_path"]
                         and os.path.exists(existing["file_path"])
+                        and existing["file_path"] not in matched_files
                     ):
                         status = "completed"
                         file_path = existing["file_path"]
+                        matched_files.add(existing["file_path"])
 
                 upsert_track(conn, artist_id, None, query, title, status, file_path, album=album)
 
