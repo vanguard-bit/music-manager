@@ -71,7 +71,7 @@ def get_collection_dir(name, is_playlist=False):
     sanitized = sanitize_artist_name(name)
     if is_playlist:
         return os.path.join(MUSIC_DIR, "playlist", sanitized)
-    return os.path.join(MUSIC_DIR, sanitized)
+    return os.path.join(MUSIC_DIR, "artist", sanitized)
 
 def get_or_create_collection(conn, name, is_playlist=False):
     """Checks if collection exists in artists table; if not, inserts it with correct is_playlist flag."""

@@ -73,7 +73,7 @@ def test_bootstrap_artist(tmp_path):
          
         from music_manager.database import init_db, get_db_connection, bootstrap_artist, get_pending_tracks
         
-        artist_dir = test_music_dir / "Lana Del Rey"
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
         artist_dir.mkdir(parents=True)
         
         # Create a dummy tracks.txt with two songs
@@ -110,7 +110,7 @@ def test_bootstrap_artist_sync_delete(tmp_path):
 
         from music_manager.database import get_db_connection, bootstrap_artist
 
-        artist_dir = test_music_dir / "Lana Del Rey"
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
         artist_dir.mkdir(parents=True)
 
         tracks_txt = artist_dir / "tracks.txt"
@@ -170,7 +170,7 @@ def test_bootstrap_artist_no_sync_delete_preserves_stale(tmp_path):
 
         from music_manager.database import get_db_connection, bootstrap_artist
 
-        artist_dir = test_music_dir / "Lana Del Rey"
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
         artist_dir.mkdir(parents=True)
 
         tracks_txt = artist_dir / "tracks.txt"
@@ -214,7 +214,7 @@ def test_bootstrap_preserves_completed_after_itunes_rename(tmp_path):
 
         from music_manager.database import get_db_connection, bootstrap_artist, get_or_create_artist, upsert_track
 
-        artist_dir = test_music_dir / "Lana Del Rey"
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
         artist_dir.mkdir(parents=True)
 
         tracks_txt = artist_dir / "tracks.txt"

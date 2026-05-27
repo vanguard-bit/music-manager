@@ -35,7 +35,7 @@ def test_download_skips_already_completed(mock_env):
     are completely skipped without running yt-dlp.
     """
     music_dir = mock_env["music_dir"]
-    artist_dir = music_dir / "Lana Del Rey"
+    artist_dir = music_dir / "artist" / "Lana Del Rey"
     artist_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Create a tracks.txt list
@@ -89,7 +89,7 @@ def test_pending_tracks_are_downloaded_and_completed(mock_env):
     Verify that pending tracks are downloaded, embedded, and successfully updated to completed inside SQLite.
     """
     music_dir = mock_env["music_dir"]
-    artist_dir = music_dir / "Lana Del Rey"
+    artist_dir = music_dir / "artist" / "Lana Del Rey"
     artist_dir.mkdir(parents=True, exist_ok=True)
 
     tracks_txt = artist_dir / "tracks.txt"
@@ -146,7 +146,7 @@ def test_download_failures_recorded_in_db(mock_env):
     Verify that failures (e.g. yt-dlp error) are correctly written to the database with error details.
     """
     music_dir = mock_env["music_dir"]
-    artist_dir = music_dir / "Lana Del Rey"
+    artist_dir = music_dir / "artist" / "Lana Del Rey"
     artist_dir.mkdir(parents=True, exist_ok=True)
 
     tracks_txt = artist_dir / "tracks.txt"
@@ -191,7 +191,7 @@ def test_downloader_hardlinks_duplicates(mock_env):
     music_dir = mock_env["music_dir"]
     
     # 1. Set up regular artist collection
-    artist_dir = music_dir / "Lana Del Rey"
+    artist_dir = music_dir / "artist" / "Lana Del Rey"
     artist_dir.mkdir(parents=True, exist_ok=True)
     (artist_dir / "tracks.txt").write_text("Lana Del Rey - Born To Die\n")
     

@@ -341,19 +341,21 @@ def artist_completer(prefix, **kwargs):
     import os
     artists = set()
     
-    # 1. Scan from folders on disk
-    if os.path.exists(MUSIC_DIR):
-        for item in os.listdir(MUSIC_DIR):
-            if item == "playlist":
-                playlist_dir = os.path.join(MUSIC_DIR, "playlist")
-                if os.path.exists(playlist_dir):
-                    for pl in os.listdir(playlist_dir):
-                        if os.path.isdir(os.path.join(playlist_dir, pl)):
-                            artists.add(pl)
-            elif os.path.isdir(os.path.join(MUSIC_DIR, item)):
+    # 1. Scan artist folders on disk
+    artist_base = os.path.join(MUSIC_DIR, "artist")
+    if os.path.exists(artist_base):
+        for item in os.listdir(artist_base):
+            if os.path.isdir(os.path.join(artist_base, item)):
                 artists.add(item)
                 
-    # 2. Scan from database rows
+    # 2. Scan playlist folders on disk
+    playlist_base = os.path.join(MUSIC_DIR, "playlist")
+    if os.path.exists(playlist_base):
+        for item in os.listdir(playlist_base):
+            if os.path.isdir(os.path.join(playlist_base, item)):
+                artists.add(item)
+                
+    # 3. Scan from database rows
     try:
         with get_db_connection() as conn:
             cursor = conn.cursor()
