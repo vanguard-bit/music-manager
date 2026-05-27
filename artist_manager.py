@@ -5,10 +5,29 @@ import sys
 import argparse
 import csv
 import glob
+import threading
+import urllib.request
+import urllib.parse
+import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Prompt, Confirm
+
+from metadata_embedder import (
+    cleanup_artist_dir,
+    embed_m4a_metadata,
+    parse_track_query,
+    sanitize_filename,
+)
+
+console = Console()
+print_lock = threading.Lock()
+
+def safe_print(message):
+    with print_lock:
+        console.print(message)
 
 
 def load_spotify_credentials(env_path=".env"):
@@ -140,9 +159,145 @@ def extract_tracks_from_csv(csv_path):
     return tracks
 
 
-def run_yt_download(artist_name, cookies_path=None, audio_format="m4a"):
+def download_single_track(track, artist_dir, cookies_path, cookies_from_browser, audio_format, index, total):
+    safe_print(f"[{index}/{total}] Starting search & download: {track}")
+    _, title = parse_track_query(track)
+    output_stem = sanitize_filename(title or track)
+    expected_path = os.path.join(artist_dir, f"{output_stem}.{audio_format}")
+
+    cmd = [
+        "./env/bin/yt-dlp",
+        "--js-runtimes",
+        "node",
+        "--remote-components",
+        "ejs:github",
+        "--extract-audio",
+        "--audio-format",
+        audio_format,
+        "--no-embed-thumbnail",
+        "--no-embed-metadata",
+        "--no-write-thumbnail",
+        "--force-overwrites",
+        "--output",
+        f"{artist_dir}/{output_stem}.%(ext)s",
+        f"ytsearch1:{track}",
+    ]
+
+    if cookies_from_browser:
+        cmd.extend(["--cookies-from-browser", cookies_from_browser])
+    elif cookies_path and os.path.exists(cookies_path):
+        cmd.extend(["--cookies", cookies_path])
+
+    try:
+        process = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if process.returncode == 0 and os.path.exists(expected_path):
+            safe_print(f"[{index}/{total}] [bold green]Successfully downloaded:[/bold green] {track}")
+            return True, expected_path
+
+        err_msg = process.stderr or process.stdout or ""
+        last_lines = "\n".join(
+            [line.strip() for line in err_msg.strip().split("\n") if line.strip()][-3:]
+        )
+        safe_print(f"[{index}/{total}] [bold red]Failed to download '{track}':[/bold red]\n{last_lines}")
+        return False, None
+    except Exception as e:
+        safe_print(f"[{index}/{total}] [bold red]Error downloading '{track}':[/bold red] {e}")
+        return False, None
+
+
+def embed_downloaded_track(track, audio_path, index, total, audio_format):
+    if audio_format != "m4a":
+        safe_print(
+            f"[{index}/{total}] [yellow]Skipping metadata embed for non-m4a file:[/yellow] {track}"
+        )
+        return False
+
+    artist, title = parse_track_query(track)
+    safe_print(f"[{index}/{total}] Embedding metadata: {track}")
+    try:
+        success, final_path = embed_m4a_metadata(audio_path, artist, title)
+        if success:
+            safe_print(
+                f"[{index}/{total}] [bold green]Metadata embedded:[/bold green] {os.path.basename(final_path)}"
+            )
+            return True
+        safe_print(f"[{index}/{total}] [yellow]Metadata embed skipped (no match):[/yellow] {track}")
+        return False
+    except Exception as e:
+        safe_print(f"[{index}/{total}] [bold red]Metadata embed failed for '{track}':[/bold red] {e}")
+        return False
+
+
+def download_lyrics_for_all_m4a(artist_name):
+    artist_dir = f"songs/{artist_name}"
+    if not os.path.exists(artist_dir):
+        safe_print(f"[bold red]Error: Artist directory not found at '{artist_dir}'[/bold red]")
+        return
+        
+    m4a_files = glob.glob(f"{artist_dir}/*.m4a")
+    if not m4a_files:
+        safe_print(f"[bold yellow]No .m4a audio files found inside '{artist_dir}' to fetch lyrics for.[/bold yellow]")
+        return
+        
+    safe_print(f"\nScanning [bold cyan]{len(m4a_files)}[/bold cyan] audio files for synced lyrics from LRCLIB...")
+    
+    lyrics_count = 0
+    for m4a_path in m4a_files:
+        base_name = os.path.splitext(os.path.basename(m4a_path))[0]
+        lrc_path = os.path.join(artist_dir, f"{base_name}.lrc")
+        
+        # Skip if LRC file already exists
+        if os.path.exists(lrc_path):
+            continue
+            
+        # Clean search query (remove YouTube noise)
+        query = base_name
+        query = re.sub(r'\s*[\(\[][^)]*official[^)]*[\)\]]', '', query, flags=re.IGNORECASE)
+        query = re.sub(r'\s*[\(\[][^)]*video[^)]*[\)\]]', '', query, flags=re.IGNORECASE)
+        query = re.sub(r'\s*[\(\[][^)]*lyrics[^)]*[\)\]]', '', query, flags=re.IGNORECASE)
+        query = re.sub(r'\s*[\(\[][^)]*audio[^)]*[\)\]]', '', query, flags=re.IGNORECASE)
+        query = re.sub(r'\s*[\(\[][^)]*hq[^)]*[\)\]]', '', query, flags=re.IGNORECASE)
+        query = query.strip()
+        
+        safe_print(f"Searching synced lyrics for: [dim]{query}[/dim]")
+        url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": query})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                results = json.loads(r.read().decode("utf-8"))
+                if results and isinstance(results, list):
+                    # Find the first result that has synced lyrics
+                    for res in results:
+                       synced = res.get("syncedLyrics")
+                       if synced:
+                           with open(lrc_path, "w", encoding="utf-8") as lf:
+                               lf.write(synced)
+                           safe_print(f"  [bold green]✓ Synced lyrics saved:[/bold green] {base_name}.lrc")
+                           lyrics_count += 1
+                           break
+        except Exception as e:
+            # Silent skip on network/API errors
+            pass
+            
+    safe_print(f"Synced lyrics update finished! Saved [green]{lyrics_count}[/green] new LRC files.")
+
+
+def run_yt_download(artist_name, cookies_path=None, cookies_from_browser=None, audio_format="m4a", threads=3):
     artist_dir = f"songs/{artist_name}"
     
+    if cookies_from_browser:
+        safe_print(f"Extracting cookies directly from browser: [bold cyan]{cookies_from_browser}[/bold cyan]")
+    elif cookies_path and os.path.exists(cookies_path):
+        safe_print(f"Using cookies file: [bold cyan]{cookies_path}[/bold cyan]")
+    else:
+        safe_print(f"[bold yellow]Warning: Cookies file or browser source not specified. Downloads may fail for age-restricted or authenticated tracks.[/bold yellow]")
+        
     # 1. Search for any CSV files first (e.g. Exportify exports)
     csv_files = glob.glob(f"{artist_dir}/*.csv")
     tracks = []
@@ -150,74 +305,116 @@ def run_yt_download(artist_name, cookies_path=None, audio_format="m4a"):
     
     if csv_files:
         source_file = csv_files[0]
-        print(f"\n[bold green]Found CSV tracklist file:[/bold green] {source_file}")
+        safe_print(f"\n[bold green]Found CSV tracklist file:[/bold green] {source_file}")
         tracks = extract_tracks_from_csv(source_file)
     else:
         # Fallback to txt file
         tracks_file = f"{artist_dir}/tracks.txt"
         if os.path.exists(tracks_file):
             source_file = tracks_file
-            print(f"\n[bold green]Found text tracklist file:[/bold green] {source_file}")
+            safe_print(f"\n[bold green]Found text tracklist file:[/bold green] {source_file}")
             try:
                 with open(tracks_file, "r", encoding="utf-8") as f:
                     tracks = [line.strip() for line in f if line.strip()]
             except Exception as e:
-                print(f"Error reading tracks file: {e}")
+                safe_print(f"[red]Error reading tracks file: {e}[/red]")
                 return False
                 
     if not source_file:
-        print(f"\nError: No tracklist file found in: {artist_dir}")
-        print("\n--- To download without a Spotify Premium Account ---")
-        print("1. Go to a free online playlist exporter (like Exportify, Soundiiz, or TunemyMusic).")
-        print("2. Export your Spotify playlist as a CSV or Text tracklist file.")
-        print(f"3. Place that file inside your artist folder: '{artist_dir}/'")
-        print("4. Re-run this tool and choose Option 6 or the 'yt-download' action!\n")
+        safe_print(f"\n[red]Error: No tracklist file found in: {artist_dir}[/red]")
+        safe_print("\n--- To download without a Spotify Premium Account ---")
+        safe_print("1. Go to a free online playlist exporter (like Exportify, Soundiiz, or TunemyMusic).")
+        safe_print("2. Export your Spotify playlist as a CSV or Text tracklist file.")
+        safe_print(f"3. Place that file inside your artist folder: '{artist_dir}/'")
+        safe_print("4. Re-run this tool and choose Option 6 or the 'yt-download' action!\n")
         return False
         
     if not tracks:
-        print(f"Error: No tracks could be extracted from {source_file}.")
+        safe_print(f"[red]Error: No tracks could be extracted from {source_file}.[/red]")
         return False
+
+    # Deduplicate tracks preserving order
+    seen = set()
+    deduped_tracks = []
+    for track in tracks:
+        if track not in seen:
+            seen.add(track)
+            deduped_tracks.append(track)
+    tracks = deduped_tracks
         
-    print(f"\nSuccessfully parsed {len(tracks)} tracks from {os.path.basename(source_file)}. Starting download via yt-dlp...\n")
-    
-    for i, track in enumerate(tracks):
-        print(f"\n[{i+1}/{len(tracks)}] Searching & Downloading: {track}")
-        cmd = [
-            "./env/bin/yt-dlp",
-            "--js-runtimes",
-            "node",
-            "--remote-components",
-            "ejs:github",
-            "--extract-audio",
-            "--audio-format",
-            audio_format,
-            "--output",
-            f"{artist_dir}/%(title)s.%(ext)s",
-            f"ytsearch1:{track}"
-        ]
-        
-        if cookies_path and os.path.exists(cookies_path):
-            cmd.extend(["--cookies", cookies_path])
-            
-        try:
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1
-            )
-            for line in process.stdout:
-                line_str = line.strip()
-                if "[download]" in line_str or "[ExtractAudio]" in line_str:
-                    print("  " + line_str)
-            process.wait()
-            if process.returncode != 0:
-                print(f"  Warning: Failed to download '{track}' (exit code {process.returncode})")
-        except Exception as e:
-            print(f"  Error downloading '{track}': {e}")
-            
-    print("\nAll direct downloads finished!")
+    safe_print(f"\nSuccessfully parsed {len(tracks)} tracks from {os.path.basename(source_file)}.")
+    safe_print(
+        f"Starting concurrent downloads via yt-dlp using [bold cyan]{threads}[/bold cyan] threads "
+        f"with metadata sidecar...\n"
+    )
+
+    success_count = 0
+    failure_count = 0
+    embed_success_count = 0
+    embed_failure_count = 0
+    track_indexes = {track: index + 1 for index, track in enumerate(tracks)}
+
+    with ThreadPoolExecutor(max_workers=threads) as download_executor, ThreadPoolExecutor(
+        max_workers=threads
+    ) as embed_executor:
+        download_futures = {
+            download_executor.submit(
+                download_single_track,
+                track,
+                artist_dir,
+                cookies_path,
+                cookies_from_browser,
+                audio_format,
+                track_indexes[track],
+                len(tracks),
+            ): track
+            for track in tracks
+        }
+        embed_futures = []
+
+        for future in as_completed(download_futures):
+            track = download_futures[future]
+            index = track_indexes[track]
+            try:
+                success, audio_path, *rest = future.result()
+                if success and audio_path:
+                    success_count += 1
+                    embed_futures.append(
+                        embed_executor.submit(
+                            embed_downloaded_track,
+                            track,
+                            audio_path,
+                            index,
+                            len(tracks),
+                            audio_format,
+                        )
+                    )
+                else:
+                    failure_count += 1
+            except Exception as exc:
+                safe_print(f"[bold red]Exception occurred while downloading '{track}':[/bold red] {exc}")
+                failure_count += 1
+
+        for future in as_completed(embed_futures):
+            try:
+                if future.result():
+                    embed_success_count += 1
+                else:
+                    embed_failure_count += 1
+            except Exception as exc:
+                safe_print(f"[bold red]Exception occurred during metadata embed:[/bold red] {exc}")
+                embed_failure_count += 1
+
+    cleanup_artist_dir(artist_dir, audio_format)
+
+    safe_print(f"\n[bold green]All direct downloads finished![/bold green]")
+    safe_print(f"Successfully downloaded: [green]{success_count}[/green]")
+    if failure_count > 0:
+        safe_print(f"Failed to download: [red]{failure_count}[/red]")
+    safe_print(f"Metadata embedded: [green]{embed_success_count}[/green]")
+    if embed_failure_count > 0:
+        safe_print(f"Metadata embed skipped/failed: [yellow]{embed_failure_count}[/yellow]")
+
     return True
 
 
@@ -256,9 +453,11 @@ def run_cli_mode(args):
             
     for action in actions_queue:
         if action == "yt-download":
-            success = run_yt_download(artist_name, args.cookies, args.format)
+            success = run_yt_download(artist_name, args.cookies, args.cookies_from_browser, args.format, args.threads)
             if not success:
                 sys.exit(1)
+        elif action == "lyrics":
+            download_lyrics_for_all_m4a(artist_name)
         else:
             cmd = build_spotdl_command(
                 action=action,
@@ -281,9 +480,6 @@ def run_cli_mode(args):
                 print(f"\nAction '{action}' failed! Stopping execution.")
                 sys.exit(1)
     print("\nAll actions completed successfully!")
-
-
-console = Console()
 
 
 def run_interactive_mode():
@@ -319,9 +515,10 @@ def run_interactive_mode():
     console.print("3. [bold]Search Only[/bold] (Fetch tracklist & save list file; do not download)")
     console.print("4. [bold]Download Only[/bold] (Download tracks from existing saved list file)")
     console.print("5. [bold]Sync Only[/bold] (Sync folder from existing saved list file)")
-    console.print("6. [bold]Download from Text File (yt-dlp)[/bold] (No Spotify Premium required!)")
+    console.print("6. [bold]Download from Text File (yt-dlp)[/bold] (No Spotify Premium required! Embeds metadata + lyrics sidecar)")
+    console.print("7. [bold]Fetch Synced Lyrics (.lrc)[/bold] (Fetches high-quality synced lyrics from LRCLIB)")
     
-    choice = Prompt.ask("Select option", choices=["1", "2", "3", "4", "5", "6"], default="1")
+    choice = Prompt.ask("Select option", choices=["1", "2", "3", "4", "5", "6", "7"], default="1")
     
     # Determine action chain
     actions_queue = []
@@ -337,6 +534,8 @@ def run_interactive_mode():
         actions_queue = ["sync"]
     elif choice == "6":
         actions_queue = ["yt-download"]
+    elif choice == "7":
+        actions_queue = ["lyrics"]
         
     query = None
     if "search" in actions_queue:
@@ -354,13 +553,34 @@ def run_interactive_mode():
     console.print("\n[bold cyan]Select Audio Format:[/bold cyan] (Direct m4a is faster and lossless for YouTube)")
     audio_format = Prompt.ask("Select format", choices=["m4a", "mp3", "flac", "wav"], default="m4a")
     
+    # Prompt for browser cookies if choice is yt-download
+    cookies_from_browser = None
+    if choice == "6" or "yt-download" in actions_queue:
+        if Confirm.ask("Would you like to import cookies directly from your browser to bypass age restrictions?"):
+            cookies_from_browser = Prompt.ask(
+                "Select browser", 
+                choices=["chrome", "firefox", "brave", "opera", "safari", "edge"], 
+                default="chrome"
+            )
+            
+    # Prompt for threads count if choice is yt-download
+    threads = 3
+    if choice == "6" or "yt-download" in actions_queue:
+        threads_raw = Prompt.ask("Enter number of concurrent download threads", default="3")
+        try:
+            threads = int(threads_raw)
+        except ValueError:
+            threads = 3
+            
     # Execute Action Queue
     for action in actions_queue:
         if action == "yt-download":
-            success = run_yt_download(artist_name, cookies_path, audio_format)
+            success = run_yt_download(artist_name, cookies_path, cookies_from_browser, audio_format, threads)
             if not success:
-                console.print(Panel(f"[red]Error: Direct download fallback failed![/red]", border_style="red"))
+                console.print(Panel("[red]Error: Direct download fallback failed![/red]", border_style="red"))
                 sys.exit(1)
+        elif action == "lyrics":
+            download_lyrics_for_all_m4a(artist_name)
         else:
             console.print(Panel(f"Starting Lifecycle Action: [bold cyan]{action}[/bold cyan]...", border_style="cyan"))
             cmd = build_spotdl_command(
@@ -390,8 +610,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Spotify Artist Discography Manager (Playlist-Sourced)")
     parser.add_argument("-n", "--name", help="Artist Name (for folder and file naming)")
     parser.add_argument("-q", "--query", help="Spotify Playlist URL or URI")
-    parser.add_argument("-a", "--action", choices=["search", "download", "sync", "search-download", "search-sync", "yt-download"], help="Target action lifecycle")
+    parser.add_argument("-a", "--action", choices=["search", "download", "sync", "search-download", "search-sync", "yt-download", "lyrics"], help="Target action lifecycle")
     parser.add_argument("-f", "--format", choices=["m4a", "mp3", "flac", "wav"], default="m4a", help="Audio download format (m4a, mp3, flac, wav)")
+    parser.add_argument("-t", "--threads", type=int, default=3, help="Number of concurrent download threads for yt-download (default: 3)")
+    parser.add_argument("-b", "--cookies-from-browser", help="Extract cookies from browser (chrome, firefox, brave, opera, safari, edge, etc.)")
     parser.add_argument("-o", "--output-dir", help="Override output directory path")
     parser.add_argument("-c", "--cookies", default="songs/ytcookies.txt", help="Path to cookies file")
     
