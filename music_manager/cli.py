@@ -441,6 +441,11 @@ def build_parser():
 
 def run_cli(argv=None):
     import argcomplete
+    from music_manager.database import init_db
+    
+    # Ensure database is initialized and migrated before running any command
+    init_db()
+    
     parser = build_parser()
     argcomplete.autocomplete(parser)
     args = parser.parse_args(argv)
