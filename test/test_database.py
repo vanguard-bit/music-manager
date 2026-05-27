@@ -98,3 +98,70 @@ def test_bootstrap_artist(tmp_path):
             assert pending[0]["status"] == "pending"
 
 
+def test_bootstrap_artist_sync_delete(tmp_path):
+    """Tracks removed from the tracklist are pruned when sync_delete=True."""
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import get_db_connection, bootstrap_artist
+
+        artist_dir = test_music_dir / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+
+        tracks_txt = artist_dir / "tracks.txt"
+        tracks_txt.write_text("Lana Del Rey - Born To Die\nLana Del Rey - Video Games\n")
+        bootstrap_artist("Lana Del Rey", sync_delete=False)
+
+        with get_db_connection() as conn:
+            c = conn.cursor()
+            c.execute("SELECT COUNT(*) AS n FROM tracks")
+            assert c.fetchone()["n"] == 2
+
+        # Remove one song from the tracklist
+        tracks_txt.write_text("Lana Del Rey - Born To Die\n")
+        result = bootstrap_artist("Lana Del Rey", sync_delete=True)
+
+        assert result["removed"] == 1
+        assert result["upserted"] == 1
+
+        with get_db_connection() as conn:
+            c = conn.cursor()
+            c.execute("SELECT COUNT(*) AS n FROM tracks")
+            assert c.fetchone()["n"] == 1
+            c.execute("SELECT title FROM tracks")
+            assert c.fetchone()["title"] == "Born To Die"
+
+
+def test_bootstrap_artist_no_sync_delete_preserves_stale(tmp_path):
+    """When sync_delete=False, tracks removed from the tracklist are kept in the DB."""
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import get_db_connection, bootstrap_artist
+
+        artist_dir = test_music_dir / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+
+        tracks_txt = artist_dir / "tracks.txt"
+        tracks_txt.write_text("Lana Del Rey - Born To Die\nLana Del Rey - Video Games\n")
+        bootstrap_artist("Lana Del Rey", sync_delete=False)
+
+        # Remove one song — but run without sync_delete
+        tracks_txt.write_text("Lana Del Rey - Born To Die\n")
+        result = bootstrap_artist("Lana Del Rey", sync_delete=False)
+
+        assert result["removed"] == 0
+        with get_db_connection() as conn:
+            c = conn.cursor()
+            c.execute("SELECT COUNT(*) AS n FROM tracks")
+            assert c.fetchone()["n"] == 2  # both tracks still present

@@ -162,7 +162,19 @@ def extract_tracks_from_csv(csv_path):
         pass
     return tracks
 
-def bootstrap_artist(artist_name):
+def bootstrap_artist(artist_name, sync_delete=False):
+    """Seed the database from the artist's tracklist file.
+
+    Args:
+        artist_name:  Name of the artist (matches folder in MUSIC_DIR).
+        sync_delete:  When True, delete DB tracks whose query is no longer
+                      present in the current tracklist (real sync behaviour).
+                      When False (default), only upsert — never delete.
+
+    Returns:
+        dict with keys 'upserted' and 'removed' (count of removed tracks,
+        always 0 when sync_delete=False).
+    """
     init_db()
     artist_dir = os.path.join(MUSIC_DIR, artist_name)
     if not os.path.exists(artist_dir):
@@ -173,7 +185,7 @@ def bootstrap_artist(artist_name):
     csv_files = glob.glob(os.path.join(artist_dir, "*.csv"))
     if csv_files:
         tracks = extract_tracks_from_csv(csv_files[0])
-    
+
     # Fallback to tracks.txt if csv is missing or empty
     if not tracks:
         tracks_file = os.path.join(artist_dir, "tracks.txt")
@@ -181,7 +193,7 @@ def bootstrap_artist(artist_name):
             with open(tracks_file, "r", encoding="utf-8") as f:
                 tracks = [line.strip() for line in f if line.strip()]
 
-    # Deduplicate
+    # Deduplicate while preserving order
     seen = set()
     deduped = []
     for t in tracks:
@@ -189,24 +201,47 @@ def bootstrap_artist(artist_name):
             seen.add(t)
             deduped.append(t)
     tracks = deduped
+    tracklist_set = set(tracks)
 
     # Cache files on disk once to avoid O(N^2) listdirs
     files_in_dir = os.listdir(artist_dir) if os.path.exists(artist_dir) else []
     files_lower_map = {f.lower(): f for f in files_in_dir}
 
+    removed = 0
+
     with get_db_connection() as conn:
         # Wrap everything in a single SQLite transaction block
         with conn:
             artist_id = get_or_create_artist(conn, artist_name)
-            
+
+            # ── Remove stale tracks (sync_delete mode) ─────────────────────
+            if sync_delete:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT id, query FROM tracks WHERE artist_id = ?",
+                    (artist_id,),
+                )
+                stale_ids = [
+                    row["id"]
+                    for row in cursor.fetchall()
+                    if row["query"] not in tracklist_set
+                ]
+                if stale_ids:
+                    conn.executemany(
+                        "DELETE FROM tracks WHERE id = ?",
+                        [(i,) for i in stale_ids],
+                    )
+                    removed = len(stale_ids)
+
+            # ── Upsert current tracklist ────────────────────────────────────
             for track in tracks:
                 artist, title = parse_track_query(track)
                 output_stem = sanitize_filename(title or track)
                 expected_name = f"{output_stem}.m4a"
-                
+
                 file_path = None
                 status = "pending"
-                
+
                 # Fast O(1) checks on cached file names
                 if expected_name.lower() in files_lower_map:
                     status = "completed"
@@ -220,5 +255,7 @@ def bootstrap_artist(artist_name):
                                 status = "completed"
                                 file_path = os.path.join(artist_dir, f_original)
                                 break
-                
+
                 upsert_track(conn, artist_id, None, track, title, status, file_path)
+
+    return {"upserted": len(tracks), "removed": removed}

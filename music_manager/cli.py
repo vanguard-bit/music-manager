@@ -5,10 +5,11 @@ Argument-parser CLI frontend for Music Manager.
 
 Subcommands
 -----------
-  sync    <artist>     Download/sync all pending tracks for an artist.
+  sync    <artist>     True sync: update DB from tracklist, download pending.
   status  <artist>     Show a summary of track statuses for an artist.
   list                 List all artists stored in the database.
-  bootstrap <artist>   Scan disk and seed the database without downloading.
+  bootstrap <artist>   Seed the database without downloading.
+  remove  <artist>     Remove specific tracks from the database.
 """
 import argparse
 import sys
@@ -50,17 +51,86 @@ def cmd_sync(args):
 
 
 def cmd_bootstrap(args):
-    """Scan disk and seed the database without downloading."""
+    """Seed the database from tracklist without downloading."""
     from music_manager.database import bootstrap_artist
 
     artist = args.artist
-    console.print(f"\n[bold cyan]Bootstrapping[/bold cyan] artist: [bold]{artist}[/bold]…")
+    sync_delete = not args.no_sync_delete
+    mode = "sync" if sync_delete else "upsert-only"
+    console.print(f"\n[bold cyan]Bootstrapping[/bold cyan] artist: [bold]{artist}[/bold] [dim]({mode})[/dim]…")
     try:
-        bootstrap_artist(artist)
-        console.print(f"[bold green]✓ Bootstrap complete for '{artist}'.[/bold green]")
+        result = bootstrap_artist(artist, sync_delete=sync_delete)
+        removed = result.get("removed", 0)
+        upserted = result.get("upserted", 0)
+        console.print(f"[bold green]✓ Bootstrap complete for '{artist}'.[/bold green]  "
+                      f"[dim]{upserted} tracks upserted, {removed} removed.[/dim]")
     except Exception as exc:
         console.print(f"[bold red]✗ Bootstrap failed:[/bold red] {exc}")
         sys.exit(1)
+
+
+def cmd_remove(args):
+    """Remove tracks from the database for an artist."""
+    from music_manager.database import get_db_connection
+
+    artist = args.artist
+
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM artists WHERE name = ?", (artist,))
+        row = cursor.fetchone()
+        if not row:
+            console.print(f"[yellow]Artist '{artist}' not found in the database.[/yellow]")
+            return
+        artist_id = row["id"]
+
+        if args.failed:
+            with conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT COUNT(*) AS cnt FROM tracks WHERE artist_id = ? AND status = 'failed'",
+                    (artist_id,),
+                )
+                cnt = cur.fetchone()["cnt"]
+                conn.execute(
+                    "DELETE FROM tracks WHERE artist_id = ? AND status = 'failed'",
+                    (artist_id,),
+                )
+            console.print(f"[bold green]✓ Removed {cnt} failed track(s) for '{artist}'.[/bold green]")
+
+        elif args.all:
+            with conn:
+                cur = conn.cursor()
+                cur.execute("SELECT COUNT(*) AS cnt FROM tracks WHERE artist_id = ?", (artist_id,))
+                cnt = cur.fetchone()["cnt"]
+                conn.execute("DELETE FROM tracks WHERE artist_id = ?", (artist_id,))
+            console.print(f"[bold green]✓ Removed all {cnt} track(s) for '{artist}'.[/bold green]")
+
+        elif args.track:
+            query_fragment = args.track.lower()
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id, query, title FROM tracks WHERE artist_id = ?",
+                (artist_id,),
+            )
+            matches = [
+                r for r in cur.fetchall()
+                if query_fragment in r["title"].lower() or query_fragment in r["query"].lower()
+            ]
+            if not matches:
+                console.print(f"[yellow]No tracks matching '{args.track}' found for '{artist}'.[/yellow]")
+                return
+            with conn:
+                conn.executemany(
+                    "DELETE FROM tracks WHERE id = ?",
+                    [(r["id"],) for r in matches],
+                )
+            for r in matches:
+                console.print(f"  [red]−[/red] {r['query']}")
+            console.print(f"[bold green]✓ Removed {len(matches)} track(s).[/bold green]")
+
+        else:
+            console.print("[yellow]Specify --track, --failed, or --all.[/yellow]")
 
 
 def cmd_status(args):
@@ -214,9 +284,14 @@ def build_parser():
     # bootstrap
     p_boot = subparsers.add_parser(
         "bootstrap",
-        help="Scan disk and seed the database without downloading.",
+        help="Seed the database from tracklist without downloading.",
     )
     p_boot.add_argument("artist", help="Artist name.")
+    p_boot.add_argument(
+        "--no-sync-delete",
+        action="store_true",
+        help="Only upsert — do not remove tracks absent from the tracklist.",
+    )
     p_boot.set_defaults(func=cmd_bootstrap)
 
     # status
@@ -229,6 +304,18 @@ def build_parser():
     # list
     p_list = subparsers.add_parser("list", help="List all artists in the database.")
     p_list.set_defaults(func=cmd_list)
+
+    # remove
+    p_remove = subparsers.add_parser("remove", help="Remove tracks from the database.")
+    p_remove.add_argument("artist", help="Artist name.")
+    grp = p_remove.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--track", metavar="TITLE",
+                     help="Remove tracks whose title/query contains TITLE (case-insensitive).")
+    grp.add_argument("--failed", action="store_true",
+                     help="Remove all failed tracks.")
+    grp.add_argument("--all", action="store_true",
+                     help="Remove ALL tracks for this artist from the DB (files on disk are untouched).")
+    p_remove.set_defaults(func=cmd_remove)
 
     return parser
 

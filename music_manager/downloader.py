@@ -159,8 +159,11 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
     """
     from music_manager.database import bootstrap_artist, get_db_connection, get_or_create_artist
 
-    # 1. Bootstrap artist tracks
-    bootstrap_artist(artist_name)
+    # 1. Bootstrap artist tracks (true sync: add new + remove stale)
+    result = bootstrap_artist(artist_name, sync_delete=True)
+    removed = result.get("removed", 0)
+    if removed:
+        safe_print(f"[dim]Removed {removed} track(s) no longer in tracklist.[/dim]")
 
     # 2. Resolve artist_id from database
     artist_dir = os.path.join(MUSIC_DIR, artist_name)
