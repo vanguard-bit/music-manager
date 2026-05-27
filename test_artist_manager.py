@@ -321,7 +321,23 @@ def test_cleanup_artist_dir(tmp_path):
     cleanup_artist_dir(str(artist_dir), "m4a")
 
     remaining = {path.name for path in artist_dir.iterdir()}
-    assert remaining == {"Song.m4a", "Song.lrc", "playlist.csv"}
+    assert remaining == {"Song.m4a", "Song.lrc", "playlist.csv", "tracks.txt"}
+
+
+def test_cleanup_track_artifacts_does_not_delete_remixes(tmp_path):
+    from metadata_embedder import cleanup_track_artifacts
+
+    # Create dummy directory structure
+    (tmp_path / "Song.m4a").write_text("audio")
+    (tmp_path / "Song.webp").write_text("cover")
+    (tmp_path / "Song (Remix).m4a").write_text("remix audio")
+
+    cleanup_track_artifacts(str(tmp_path / "Song.m4a"))
+
+    # Verify Song (Remix).m4a is preserved, while Song.webp is deleted
+    assert (tmp_path / "Song.m4a").exists()
+    assert (tmp_path / "Song (Remix).m4a").exists()
+    assert not (tmp_path / "Song.webp").exists()
 
 
 def test_embed_m4a_metadata(tmp_path):

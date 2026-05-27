@@ -206,7 +206,8 @@ def cleanup_track_artifacts(audio_path):
     basename = os.path.basename(base)
 
     for filename in os.listdir(directory):
-        if not filename.startswith(basename):
+        # Only clean up files that start with the exact basename followed by a dot
+        if not filename.startswith(basename + "."):
             continue
         path = os.path.join(directory, filename)
         if path == audio_path or path == f"{base}.lrc":
@@ -216,7 +217,7 @@ def cleanup_track_artifacts(audio_path):
 
 
 def cleanup_artist_dir(artist_dir, audio_ext="m4a"):
-    allowed = {f".{audio_ext.lower()}", ".lrc", ".csv"}
+    allowed = {f".{audio_ext.lower()}", ".lrc", ".csv", ".txt", ".spotdl"}
     for filename in os.listdir(artist_dir):
         path = os.path.join(artist_dir, filename)
         if not os.path.isfile(path):
