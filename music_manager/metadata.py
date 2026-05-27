@@ -62,14 +62,34 @@ def normalize_for_match(text):
     return text.strip()
 
 
+def strip_featuring(text):
+    if not text:
+        return ""
+    # Strip (feat. ...), [feat. ...], (with ...), [with ...], (featuring ...), etc.
+    text = re.sub(r"\s*[\(\[](feat|with|featuring)\b.*?[\)\]]", "", text, flags=re.IGNORECASE)
+    # Strip trailing featuring info without parentheses
+    text = re.sub(r"\s+\b(feat|with|featuring)\b.*$", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
 def titles_match(raw_title1, raw_title2):
     t1 = normalize_for_match(raw_title1)
     t2 = normalize_for_match(raw_title2)
+    if t1 == t2:
+        return True
+
+    t1_clean = normalize_for_match(strip_featuring(raw_title1))
+    t2_clean = normalize_for_match(strip_featuring(raw_title2))
+    if t1_clean == t2_clean and t1_clean:
+        return True
     
     words1 = t1.split()
     words2 = t2.split()
     if len(words1) != len(words2):
-        return False
+        words1 = t1_clean.split()
+        words2 = t2_clean.split()
+        if len(words1) != len(words2):
+            return False
         
     for w1, w2 in zip(words1, words2):
         if w1 == w2:
@@ -114,6 +134,9 @@ def albums_match(expected_album, candidate_album):
         return False
     if expected == candidate:
         return True
+    for term in ("single", "ep", "remix"):
+        if term in candidate and term not in expected:
+            return False
     return expected in candidate or candidate in expected
 
 
