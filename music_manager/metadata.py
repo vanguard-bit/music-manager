@@ -422,12 +422,13 @@ def embed_m4a_metadata(m4a_path, artist, title, album=None):
 
     cover_data = fetch_cover_for_match(match)
 
-    album = match.get("collectionName", "")
+    # Prioritize user-provided album name (e.g. from Spotify CSV) to keep album tags uniform
+    album_to_use = album if album else match.get("collectionName", "")
     canonical_title = resolve_canonical_title(match["trackName"], title)
     synced_lyrics = fetch_synced_lyrics(
         match.get("artistName", artist),
         canonical_title,
-        album or None,
+        album_to_use or None,
     )
 
     audio = MP4(m4a_path)
@@ -438,9 +439,14 @@ def embed_m4a_metadata(m4a_path, artist, title, album=None):
 
     audio[M4A_TAG_PRESET["title"]] = [canonical_title]
     audio[M4A_TAG_PRESET["artist"]] = [match["artistName"]]
-    if album:
-        audio[M4A_TAG_PRESET["album"]] = [album]
-    audio["aART"] = [match["artistName"]]
+    if album_to_use:
+        audio[M4A_TAG_PRESET["album"]] = [album_to_use]
+
+    # Ensure Album Artist (aART) is character-for-character identical across all tracks in the collection
+    album_artist = match.get("collectionArtistName")
+    if not album_artist:
+        album_artist = artist  # Fallback to the uniform collection artist name (e.g. "Lana Del Rey")
+    audio[M4A_TAG_PRESET["albumartist"]] = [album_artist]
 
     genre = match.get("primaryGenreName", "")
     if genre:

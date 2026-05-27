@@ -549,3 +549,43 @@ def test_get_artist_collection_ids_cached():
     assert ids1 == (1440899893, 1440899900)
     assert ids2 == ids1
     assert _get_artist_collection_ids.cache_info().hits == 1
+
+
+def test_embed_m4a_metadata_writes_uniform_album_artist_and_album(tmp_path):
+    audio_path = tmp_path / "song.m4a"
+    audio_path.write_bytes(b"\x00" * 64)
+
+    itunes_result = {
+        "trackName": "Lust for Life (feat. The Weeknd)",
+        "artistName": "Lana Del Rey & The Weeknd",
+        "collectionName": "Lust for Life (Deluxe)",
+        "primaryGenreName": "Alternative",
+        "releaseDate": "2017-07-21T07:00:00Z",
+        "trackNumber": 2,
+        "trackCount": 16,
+        "discNumber": 1,
+        "discCount": 1,
+        "copyright": "Interscope",
+        "trackExplicitness": "notExplicit",
+        "trackViewUrl": "https://music.apple.com/track/2",
+        "artworkUrl100": "",
+    }
+
+    with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result), \
+         patch("music_manager.metadata.fetch_synced_lyrics", return_value=None), \
+         patch("music_manager.metadata.MP4") as mock_mp4:
+        mock_audio = MagicMock()
+        mock_mp4.return_value = mock_audio
+
+        success, final_path = embed_m4a_metadata(
+            str(audio_path),
+            "Lana Del Rey",
+            "Lust for Life",
+            album="Lust for Life",
+        )
+
+    assert success is True
+    # Verify that the album is set to the uniform parameter "Lust for Life" instead of the iTunes deluxe name
+    mock_audio.__setitem__.assert_any_call("\xa9alb", ["Lust for Life"])
+    # Verify that Album Artist (aART) is set to uniform "Lana Del Rey" instead of track featured artists
+    mock_audio.__setitem__.assert_any_call("aART", ["Lana Del Rey"])
