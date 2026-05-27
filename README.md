@@ -6,7 +6,7 @@ A local music library tool that downloads tracks from YouTube, embeds iTunes met
 
 ## Features
 
-- **True sync** — reads your tracklist (CSV or TXT), adds new tracks to the DB, removes ones you deleted, then downloads what's pending.
+- **True sync** — reads your tracklist (CSV or TXT), adds new tracks to the DB, deletes tracks you removed from the tracklist (deleting both their database rows and physical `.m4a`/`.lrc` files from disk), then downloads what's pending.
 - **Clean removal** — `remove` deletes tracks from the DB and purges the `.m4a` and `.lrc` files from disk in one command.
 - **iTunes metadata embedding** — artwork, title, artist, album, genre, release date, track/disc numbers, explicit flag, all written into the M4A tags.
 - **Synced lyrics** — fetches timestamped `.lrc` lyrics from LRCLIB and embeds them alongside each track.

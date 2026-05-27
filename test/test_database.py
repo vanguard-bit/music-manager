@@ -122,12 +122,33 @@ def test_bootstrap_artist_sync_delete(tmp_path):
             c.execute("SELECT COUNT(*) AS n FROM tracks")
             assert c.fetchone()["n"] == 2
 
+        # Create audio and lyrics files on disk for the track to be deleted
+        video_games_file = artist_dir / "Video Games.m4a"
+        video_games_file.write_text("audio content")
+        video_games_lrc = artist_dir / "Video Games.lrc"
+        video_games_lrc.write_text("lyrics content")
+
+        # Mark it completed in the DB so it has a valid file_path
+        with get_db_connection() as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE tracks SET status = 'completed', file_path = ? WHERE query = ?",
+                    (str(video_games_file), "Lana Del Rey - Video Games")
+                )
+
+        assert video_games_file.exists()
+        assert video_games_lrc.exists()
+
         # Remove one song from the tracklist
         tracks_txt.write_text("Lana Del Rey - Born To Die\n")
         result = bootstrap_artist("Lana Del Rey", sync_delete=True)
 
         assert result["removed"] == 1
         assert result["upserted"] == 1
+
+        # Assert files are physically deleted from disk
+        assert not video_games_file.exists()
+        assert not video_games_lrc.exists()
 
         with get_db_connection() as conn:
             c = conn.cursor()

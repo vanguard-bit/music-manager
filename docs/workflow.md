@@ -85,12 +85,12 @@ python main.py sync "Sabrina Carpenter"
 | Step | What happens |
 |------|-------------|
 | **Add** | New tracks in the CSV that aren't in the DB are inserted as `pending` |
-| **Remove** | Tracks in the DB that are no longer in the CSV are deleted |
+| **Remove** | Tracks in the DB that are no longer in the CSV are deleted from the database and their audio/lyrics files are deleted from disk |
 | **Download** | All `pending` tracks are downloaded and embedded |
 
 Files already on disk are **never re-downloaded** — the DB and filesystem are checked first.
 
-> **Sync only removes DB rows** when a track disappears from the tracklist — it does NOT delete the audio or `.lrc` from disk. Use `remove` explicitly if you want to purge files.
+> **Sync is fully destructive for removed tracks** — when a track disappears from the tracklist, both its DB row and physical `.m4a` and `.lrc` files are deleted to perfectly reflect the tracklist.
 
 ---
 

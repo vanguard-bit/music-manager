@@ -218,20 +218,35 @@ def bootstrap_artist(artist_name, sync_delete=False):
             if sync_delete:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT id, query FROM tracks WHERE artist_id = ?",
+                    "SELECT id, query, file_path FROM tracks WHERE artist_id = ?",
                     (artist_id,),
                 )
-                stale_ids = [
-                    row["id"]
-                    for row in cursor.fetchall()
+                stale_tracks = cursor.fetchall()
+                stale_to_delete = [
+                    row
+                    for row in stale_tracks
                     if row["query"] not in tracklist_set
                 ]
-                if stale_ids:
+                if stale_to_delete:
+                    for row in stale_to_delete:
+                        fp = row["file_path"]
+                        if fp:
+                            if os.path.exists(fp):
+                                try:
+                                    os.remove(fp)
+                                except Exception:
+                                    pass
+                            lrc = os.path.splitext(fp)[0] + ".lrc"
+                            if os.path.exists(lrc):
+                                try:
+                                    os.remove(lrc)
+                                except Exception:
+                                    pass
                     conn.executemany(
                         "DELETE FROM tracks WHERE id = ?",
-                        [(i,) for i in stale_ids],
+                        [(row["id"],) for row in stale_to_delete],
                     )
-                    removed = len(stale_ids)
+                    removed = len(stale_to_delete)
 
             # ── Load existing completed rows (keyed by query) ───────────────
             # Used below to prevent downgrading tracks that were already

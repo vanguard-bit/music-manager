@@ -30,7 +30,7 @@ python main.py sync <artist> [--threads N] [--format FMT] [--cookies-from-browse
 
 **What it does:**
 
-1. Calls `bootstrap` with `sync_delete=True` — adds new tracks from the CSV, removes stale ones.
+1. Calls `bootstrap` with `sync_delete=True` — adds new tracks from the CSV, removes stale ones from the database, and physically deletes their files from disk.
 2. Prints how many tracks were removed (if any).
 3. Downloads all tracks with `status != 'completed'` concurrently.
 4. Embeds iTunes metadata and synced lyrics after each download.
@@ -60,11 +60,11 @@ python main.py bootstrap <artist> [--no-sync-delete]
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `artist` | required | Artist name |
-| `--no-sync-delete` | off | If set, only upserts — never removes tracks missing from the tracklist |
+| `--no-sync-delete` | off | If set, only upserts — never removes tracks or deletes files missing from the tracklist |
 
-**Default behaviour (sync mode):** Tracks in the DB but absent from the current CSV/TXT are deleted. This mirrors what `sync` does before downloading.
+**Default behaviour (sync mode):** Tracks in the DB but absent from the current CSV/TXT are deleted from the database and their physical `.m4a` and `.lrc` files are deleted from disk. This mirrors what `sync` does before downloading.
 
-**With `--no-sync-delete`:** Only adds and updates — safe for incremental seeding when you don't want to clean up old entries.
+**With `--no-sync-delete`:** Only adds and updates — safe for incremental seeding when you don't want to clean up old entries or delete files.
 
 **Examples:**
 

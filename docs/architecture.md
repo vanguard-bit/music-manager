@@ -121,7 +121,7 @@ This guarantees that bootstrapping is strictly monotonic and never re-schedules 
 
 ### Sync delete
 
-`bootstrap_artist(sync_delete=True)` does a single SQL `SELECT` of all DB queries for the artist, builds a set difference against the current tracklist, and bulk-deletes stale rows in one `executemany`. This keeps the DB as the single source of truth — it always reflects exactly what's in the tracklist.
+`bootstrap_artist(sync_delete=True)` does a single SQL `SELECT` of all DB queries for the artist, builds a set difference against the current tracklist, physically deletes their associated `.m4a` and `.lrc` files from disk, and bulk-deletes stale rows in one `executemany`. This keeps both the database and the filesystem as a true representation of the active tracklist.
 
 ### Thread model
 
