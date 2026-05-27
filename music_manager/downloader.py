@@ -53,8 +53,8 @@ def deduplicate_by_hardlink(expected_path, completed_cache, title):
                     os.link(cached_lrc, expected_lrc)
                     
                 return True, cached_path
-            except Exception:
-                pass
+            except Exception as e:
+                safe_print(f"[yellow]⚠ Hardlinking failed ({e}). Falling back to download.[/yellow]")
     return False, None
 
 

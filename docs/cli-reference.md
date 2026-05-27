@@ -7,7 +7,7 @@ Complete reference for all `music-manager` subcommands.
 ## Global Options
 
 For any subcommand that operates on an artist, you can pass the `-p` / `--playlist` flag to target a playlist instead. When `--playlist` is set:
-- The command targets `MUSIC_DIR/playlist/<name>/` instead of the root `MUSIC_DIR/<name>/`.
+- The command targets `MUSIC_DIR/playlist/<name>/` instead of the regular artist directory `MUSIC_DIR/artist/<name>/`.
 - The database lookup isolates tracks matching `is_playlist = 1`.
 
 ---
@@ -22,7 +22,7 @@ python main.py sync <name> [-p] [--threads N] [--format FMT] [--cookies-from-bro
 
 | Argument | Default | Description |
 |----------|---------|-------------|
-| `name` | required | Collection name — must match the folder name under `MUSIC_DIR` (or `MUSIC_DIR/playlist`) |
+| `name` | required | Collection name — must match the folder name under `MUSIC_DIR/artist` (or `MUSIC_DIR/playlist`) |
 | `-p`, `--playlist` | off | Target a playlist instead of an artist |
 | `--threads N` | `3` | Number of concurrent yt-dlp download threads |
 | `--format FMT` | `m4a` | Audio format passed to yt-dlp (`m4a`, `mp3`, `opus`, etc.) |

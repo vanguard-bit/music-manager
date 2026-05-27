@@ -25,8 +25,9 @@ A step-by-step guide to every task you'd do with Music Manager.
 
 ```
 /mnt/hdd/music/
-└── Sabrina Carpenter/
-    └── playlist.csv          ← put your tracklist here first
+└── artist/
+    └── Sabrina Carpenter/
+        └── playlist.csv          ← put your tracklist here first
 ```
 
 ```bash
@@ -287,7 +288,7 @@ python main.py sync "Chill Hits" --playlist
 ```
 
 When you trigger the sync command on a playlist:
-1. **Deduplication Lookup:** Music Manager checks if a track in the playlist is already marked as completed anywhere else in the database (e.g. under `Sabrina Carpenter/Espresso.m4a`).
-2. **Instant Hardlinking:** If a physical match is found, Music Manager creates a **hardlink** from `Sabrina Carpenter/Espresso.m4a` to `playlist/Chill Hits/Espresso.m4a` (it links the sidecar `.lrc` file as well!).
+1. **Deduplication Lookup:** Music Manager checks if a track in the playlist is already marked as completed anywhere else in the database (e.g. under `artist/Sabrina Carpenter/Espresso.m4a`).
+2. **Instant Hardlinking:** If a physical match is found, Music Manager creates a **hardlink** from `artist/Sabrina Carpenter/Espresso.m4a` to `playlist/Chill Hits/Espresso.m4a` (it links the sidecar `.lrc` file as well!).
 3. **Zero Disk Space:** Hardlinks share the exact same sectors on disk, taking **zero additional disk space**! If you edit/delete one copy, the other remains perfectly intact.
 4. **Fast Downloads:** Any songs already in your library are linked instantly in under a microsecond, bypassing `yt-dlp` completely. Music Manager will only download the remaining tracks that are completely new to your library!
