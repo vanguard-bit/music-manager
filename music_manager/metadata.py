@@ -50,27 +50,54 @@ def sanitize_filename(name):
     return cleaned or "track"
 
 
+def normalize_for_match(text):
+    if not text:
+        return ""
+    text = text.lower()
+    # Normalize censored 'fucking' (e.g. f*****g, f***ing, f**king) to fucking
+    text = re.sub(r"\bf[u\*ckin]+g\b", "fucking", text)
+    # Replace curly typographic quotes/apostrophes with straight ones
+    text = text.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+    # Replace special dashes with simple hyphen
+    text = text.replace("—", "-").replace("–", "-")
+    # Normalize multiple spaces/newlines
+    text = " ".join(text.split())
+    # Strip non-alphanumeric/spaces for ultimate clean match
+    text = re.sub(r"[^\w\s]", "", text)
+    return text.strip()
+
+
 @lru_cache(maxsize=256)
 def search_itunes(artist, title):
     term = f"{artist} {title}".strip()
     url = "https://itunes.apple.com/search?" + urllib.parse.urlencode(
-        {"term": term, "media": "music", "entity": "song", "limit": 8}
+        {"term": term, "media": "music", "entity": "song", "limit": 25}
     )
     results = fetch_json(url).get("results", [])
     if not results:
         return None
 
-    title_lower = title.lower()
+    title_norm = normalize_for_match(title)
+    
+    # 1. First Pass: Try exact normalized match
     for result in results:
-        track_name = result.get("trackName", "").lower()
-        if track_name == title_lower:
+        track_name_norm = normalize_for_match(result.get("trackName", ""))
+        if track_name_norm == title_norm:
             return result
 
+    # 2. Second Pass: Try substring match of normalized titles (excluding remixes)
     for result in results:
-        track_name = result.get("trackName", "").lower()
-        if "remix" in track_name or "radio edit" in track_name:
+        track_name = result.get("trackName", "")
+        track_name_norm = normalize_for_match(track_name)
+        if "remix" in track_name.lower() or "radio edit" in track_name.lower():
             continue
-        if title_lower in track_name or track_name in title_lower:
+        if title_norm in track_name_norm or track_name_norm in title_norm:
+            return result
+
+    # 3. Third Pass: Substring match including remixes
+    for result in results:
+        track_name_norm = normalize_for_match(result.get("trackName", ""))
+        if title_norm in track_name_norm or track_name_norm in title_norm:
             return result
 
     return results[0]
