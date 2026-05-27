@@ -37,3 +37,56 @@ def init_db():
         );
         """)
         conn.commit()
+
+import re
+
+def sanitize_artist_name(name):
+    sanitized = re.sub(r'[^\w\s\-]', '_', name)
+    return sanitized.strip()
+
+def get_or_create_artist(conn, name):
+    cursor = conn.cursor()
+    cursor.execute("SELECT id FROM artists WHERE name = ?", (name,))
+    row = cursor.fetchone()
+    if row:
+        return row["id"]
+    sanitized = sanitize_artist_name(name)
+    cursor.execute("INSERT INTO artists (name, sanitized_name) VALUES (?, ?)", (name, sanitized))
+    conn.commit()
+    return cursor.lastrowid
+
+def upsert_track(conn, artist_id, spotify_uri, query, title, status, file_path=None):
+    cursor = conn.cursor()
+    if spotify_uri:
+        cursor.execute("SELECT id FROM tracks WHERE spotify_uri = ?", (spotify_uri,))
+        row = cursor.fetchone()
+        if row:
+            cursor.execute(
+                "UPDATE tracks SET status = ?, file_path = ? WHERE id = ?",
+                (status, file_path, row["id"])
+            )
+            conn.commit()
+            return row["id"]
+    
+    cursor.execute("SELECT id FROM tracks WHERE artist_id = ? AND query = ?", (artist_id, query))
+    row = cursor.fetchone()
+    if row:
+        cursor.execute(
+            "UPDATE tracks SET status = ?, file_path = ? WHERE id = ?",
+            (status, file_path, row["id"])
+        )
+        conn.commit()
+        return row["id"]
+    else:
+        cursor.execute(
+            "INSERT INTO tracks (artist_id, spotify_uri, query, title, status, file_path) VALUES (?, ?, ?, ?, ?, ?)",
+            (artist_id, spotify_uri, query, title, status, file_path)
+        )
+        conn.commit()
+        return cursor.lastrowid
+
+def get_pending_tracks(conn, artist_id):
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM tracks WHERE artist_id = ? AND status != 'completed'", (artist_id,))
+    return [dict(row) for row in cursor.fetchall()]
+
