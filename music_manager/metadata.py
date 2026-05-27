@@ -86,6 +86,9 @@ def fetch_synced_lyrics(artist, title, album=None):
     except Exception:
         results = []
 
+    if not isinstance(results, list):
+        results = []
+
     for result in results:
         synced = result.get("syncedLyrics")
         if synced:
@@ -99,6 +102,9 @@ def fetch_synced_lyrics(artist, title, album=None):
     except Exception:
         return None
 
+    if not isinstance(results, list):
+        results = []
+
     for result in results:
         synced = result.get("syncedLyrics")
         if synced:
@@ -110,7 +116,10 @@ def embed_m4a_metadata(m4a_path, artist, title):
     if not os.path.exists(m4a_path):
         return False, m4a_path
 
-    match = search_itunes(artist, title)
+    try:
+        match = search_itunes(artist, title)
+    except Exception:
+        match = None
     if not match:
         return False, m4a_path
 
@@ -131,7 +140,10 @@ def embed_m4a_metadata(m4a_path, artist, title):
     )
 
     audio = MP4(m4a_path)
-    audio.tags.clear()
+    if audio.tags is None:
+        audio.add_tags()
+    else:
+        audio.tags.clear()
 
     audio[M4A_TAG_PRESET["title"]] = [match["trackName"]]
     audio[M4A_TAG_PRESET["artist"]] = [match["artistName"]]
@@ -206,8 +218,8 @@ def cleanup_track_artifacts(audio_path):
     basename = os.path.basename(base)
 
     for filename in os.listdir(directory):
-        # Only clean up files that start with the exact basename followed by a dot
-        if not filename.startswith(basename + "."):
+        name, ext = os.path.splitext(filename)
+        if name != basename:
             continue
         path = os.path.join(directory, filename)
         if path == audio_path or path == f"{base}.lrc":

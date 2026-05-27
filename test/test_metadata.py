@@ -21,6 +21,22 @@ def test_cleanup_track_artifacts_preserves_remixes(tmp_path):
     assert not (tmp_path / "Song.webp").exists()
 
 
+def test_cleanup_track_artifacts_preserves_dot_prefixed_files(tmp_path):
+    from music_manager.metadata import cleanup_track_artifacts
+
+    (tmp_path / "Song.m4a").write_text("audio")
+    (tmp_path / "Song.webp").write_text("artwork")
+    (tmp_path / "Song.Remix.m4a").write_text("remix")
+    (tmp_path / "Song.Part.1.m4a").write_text("part 1")
+
+    cleanup_track_artifacts(str(tmp_path / "Song.m4a"))
+
+    assert (tmp_path / "Song.m4a").exists()
+    assert (tmp_path / "Song.Remix.m4a").exists()
+    assert (tmp_path / "Song.Part.1.m4a").exists()
+    assert not (tmp_path / "Song.webp").exists()
+
+
 def test_embed_m4a_metadata_logic(tmp_path):
     audio_path = tmp_path / "download.m4a"
     audio_path.write_bytes(b"\x00" * 64)
