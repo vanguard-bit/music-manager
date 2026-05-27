@@ -6,11 +6,11 @@ Argument-parser CLI frontend for Music Manager.
 
 Subcommands
 -----------
-  sync    <artist>     True sync: update DB from tracklist, download pending.
-  status  <artist>     Show a summary of track statuses for an artist.
-  list                 List all artists stored in the database.
-  bootstrap <artist>   Seed the database without downloading.
-  remove  <artist>     Remove specific tracks from the database.
+  sync    <name>     True sync: update DB from tracklist, download pending.
+  status  <name>     Show a summary of track statuses for an artist/playlist.
+  list               List all artists and playlists stored in the database.
+  bootstrap <name>   Seed the database without downloading.
+  remove  <name>     Remove specific tracks from the database.
 """
 import argparse
 import sys
@@ -26,16 +26,18 @@ console = Console()
 # ---------------------------------------------------------------------------
 
 def cmd_sync(args):
-    """Download all pending tracks for an artist."""
+    """Download all pending tracks for an artist or playlist."""
     from music_manager.downloader import run_yt_download
 
     artist = args.artist
     threads = args.threads
     audio_format = args.format
     browser = args.cookies_from_browser or None
+    is_playlist = getattr(args, "playlist", False)
 
+    coll_type = "playlist" if is_playlist else "artist"
     console.print(
-        f"\n[bold cyan]Syncing[/bold cyan] artist: [bold]{artist}[/bold]  "
+        f"\n[bold cyan]Syncing[/bold cyan] {coll_type}: [bold]{artist}[/bold]  "
         f"(threads={threads}, format={audio_format})\n"
     )
     success = run_yt_download(
@@ -43,6 +45,7 @@ def cmd_sync(args):
         cookies_from_browser=browser,
         audio_format=audio_format,
         threads=threads,
+        is_playlist=is_playlist,
     )
     if success:
         console.print(f"\n[bold green]✓ Sync complete for '{artist}'.[/bold green]")
@@ -53,14 +56,16 @@ def cmd_sync(args):
 
 def cmd_bootstrap(args):
     """Seed the database from tracklist without downloading."""
-    from music_manager.database import bootstrap_artist
+    from music_manager.database import bootstrap_collection
 
     artist = args.artist
     sync_delete = not args.no_sync_delete
+    is_playlist = getattr(args, "playlist", False)
+    coll_type = "playlist" if is_playlist else "artist"
     mode = "sync" if sync_delete else "upsert-only"
-    console.print(f"\n[bold cyan]Bootstrapping[/bold cyan] artist: [bold]{artist}[/bold] [dim]({mode})[/dim]…")
+    console.print(f"\n[bold cyan]Bootstrapping[/bold cyan] {coll_type}: [bold]{artist}[/bold] [dim]({mode})[/dim]…")
     try:
-        result = bootstrap_artist(artist, sync_delete=sync_delete)
+        result = bootstrap_collection(artist, is_playlist=is_playlist, sync_delete=sync_delete)
         removed = result.get("removed", 0)
         upserted = result.get("upserted", 0)
         console.print(f"[bold green]✓ Bootstrap complete for '{artist}'.[/bold green]  "
@@ -96,13 +101,15 @@ def cmd_remove(args):
     from music_manager.database import get_db_connection
 
     artist = args.artist
+    is_playlist = getattr(args, "playlist", False)
+    coll_type = "playlist" if is_playlist else "artist"
 
     with get_db_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT id FROM artists WHERE name = ?", (artist,))
+        cursor.execute("SELECT id FROM artists WHERE name = ? AND is_playlist = ?", (artist, 1 if is_playlist else 0))
         row = cursor.fetchone()
         if not row:
-            console.print(f"[yellow]Artist '{artist}' not found in the database.[/yellow]")
+            console.print(f"[yellow]{coll_type.capitalize()} '{artist}' not found in the database.[/yellow]")
             return
         artist_id = row["id"]
 
@@ -120,7 +127,7 @@ def cmd_remove(args):
                 )
             audio_del, lrc_del = _delete_files(file_paths)
             console.print(
-                f"[bold green]✓ Removed {len(file_paths)} failed track(s) for '{artist}'.[/bold green]  "
+                f"[bold green]✓ Removed {len(file_paths)} failed track(s) for {coll_type} '{artist}'.[/bold green]  "
                 f"[dim]{audio_del} audio, {lrc_del} .lrc deleted.[/dim]"
             )
 
@@ -132,7 +139,7 @@ def cmd_remove(args):
                 conn.execute("DELETE FROM tracks WHERE artist_id = ?", (artist_id,))
             audio_del, lrc_del = _delete_files(file_paths)
             console.print(
-                f"[bold green]✓ Removed all {len(file_paths)} track(s) for '{artist}'.[/bold green]  "
+                f"[bold green]✓ Removed all {len(file_paths)} track(s) for {coll_type} '{artist}'.[/bold green]  "
                 f"[dim]{audio_del} audio, {lrc_del} .lrc deleted.[/dim]"
             )
 
@@ -148,7 +155,7 @@ def cmd_remove(args):
                 if query_fragment in r["title"].lower() or query_fragment in r["query"].lower()
             ]
             if not matches:
-                console.print(f"[yellow]No tracks matching '{args.track}' found for '{artist}'.[/yellow]")
+                console.print(f"[yellow]No tracks matching '{args.track}' found for {coll_type} '{artist}'.[/yellow]")
                 return
             file_paths = [r["file_path"] for r in matches]
             with conn:
@@ -169,17 +176,19 @@ def cmd_remove(args):
 
 
 def cmd_status(args):
-    """Show track statuses for an artist."""
+    """Show track statuses for an artist or playlist."""
     from music_manager.database import get_db_connection
 
     artist = args.artist
+    is_playlist = getattr(args, "playlist", False)
+    coll_type = "playlist" if is_playlist else "artist"
 
     with get_db_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT id FROM artists WHERE name = ?", (artist,))
+        cursor.execute("SELECT id FROM artists WHERE name = ? AND is_playlist = ?", (artist, 1 if is_playlist else 0))
         row = cursor.fetchone()
         if not row:
-            console.print(f"[yellow]Artist '{artist}' not found in the database.[/yellow]")
+            console.print(f"[yellow]{coll_type.capitalize()} '{artist}' not found in the database.[/yellow]")
             console.print("Run [bold]bootstrap[/bold] or [bold]sync[/bold] first.")
             return
         artist_id = row["id"]
@@ -201,7 +210,7 @@ def cmd_status(args):
         total = cursor.fetchone()["total"]
 
     table = Table(
-        title=f"Track Status — {artist}",
+        title=f"Track Status — {coll_type.capitalize()}: {artist}",
         box=box.ROUNDED,
         show_lines=False,
         header_style="bold magenta",
@@ -257,39 +266,67 @@ def cmd_status(args):
 
 
 def cmd_list(args):
-    """List all artists in the database."""
+    """List all artists and playlists in the database."""
     from music_manager.database import get_all_artist_stats
 
-    artists = get_all_artist_stats()
+    collections = get_all_artist_stats()
 
-    if not artists:
-        console.print("[yellow]No artists found in the database.[/yellow]")
-        console.print("Run [bold]sync <artist>[/bold] to get started.")
+    if not collections:
+        console.print("[yellow]No artists or playlists found in the database.[/yellow]")
+        console.print("Run [bold]sync <name>[/bold] or [bold]sync -p <playlist>[/bold] to get started.")
         return
 
-    table = Table(
-        title="Music Manager — Artists",
-        box=box.ROUNDED,
-        header_style="bold magenta",
-        show_lines=False,
-    )
-    table.add_column("Artist", style="cyan", ratio=3)
-    table.add_column("Total",     justify="right")
-    table.add_column("✓ Done",    justify="right", style="green")
-    table.add_column("⏳ Pending", justify="right", style="yellow")
-    table.add_column("✗ Failed",  justify="right", style="red")
+    artists = [c for c in collections if not c.get("is_playlist")]
+    playlists = [c for c in collections if c.get("is_playlist")]
 
-    for a in artists:
-        table.add_row(
-            a["name"],
-            str(a["total"] or 0),
-            str(a["completed"] or 0),
-            str(a["pending"] or 0),
-            str(a["failed"] or 0),
+    if artists:
+        table_artists = Table(
+            title="Music Manager — Artists",
+            box=box.ROUNDED,
+            header_style="bold magenta",
+            show_lines=False,
         )
+        table_artists.add_column("Artist", style="cyan", ratio=3)
+        table_artists.add_column("Total",     justify="right")
+        table_artists.add_column("✓ Done",    justify="right", style="green")
+        table_artists.add_column("⏳ Pending", justify="right", style="yellow")
+        table_artists.add_column("✗ Failed",  justify="right", style="red")
 
-    console.print()
-    console.print(table)
+        for a in artists:
+            table_artists.add_row(
+                a["name"],
+                str(a["total"] or 0),
+                str(a["completed"] or 0),
+                str(a["pending"] or 0),
+                str(a["failed"] or 0),
+            )
+        console.print()
+        console.print(table_artists)
+
+    if playlists:
+        table_playlists = Table(
+            title="Music Manager — Playlists",
+            box=box.ROUNDED,
+            header_style="bold cyan",
+            show_lines=False,
+        )
+        table_playlists.add_column("Playlist", style="cyan", ratio=3)
+        table_playlists.add_column("Total",     justify="right")
+        table_playlists.add_column("✓ Done",    justify="right", style="green")
+        table_playlists.add_column("⏳ Pending", justify="right", style="yellow")
+        table_playlists.add_column("✗ Failed",  justify="right", style="red")
+
+        for p in playlists:
+            table_playlists.add_row(
+                p["name"],
+                str(p["total"] or 0),
+                str(p["completed"] or 0),
+                str(p["pending"] or 0),
+                str(p["failed"] or 0),
+            )
+        console.print()
+        console.print(table_playlists)
+
     console.print()
 
 
@@ -298,7 +335,7 @@ def cmd_list(args):
 # ---------------------------------------------------------------------------
 
 def artist_completer(prefix, **kwargs):
-    """Custom completer that autocompletes artist names from disk and SQLite DB."""
+    """Custom completer that autocompletes artist and playlist names from disk and SQLite DB."""
     from music_manager.config import MUSIC_DIR
     from music_manager.database import get_db_connection
     import os
@@ -307,7 +344,13 @@ def artist_completer(prefix, **kwargs):
     # 1. Scan from folders on disk
     if os.path.exists(MUSIC_DIR):
         for item in os.listdir(MUSIC_DIR):
-            if os.path.isdir(os.path.join(MUSIC_DIR, item)):
+            if item == "playlist":
+                playlist_dir = os.path.join(MUSIC_DIR, "playlist")
+                if os.path.exists(playlist_dir):
+                    for pl in os.listdir(playlist_dir):
+                        if os.path.isdir(os.path.join(playlist_dir, pl)):
+                            artists.add(pl)
+            elif os.path.isdir(os.path.join(MUSIC_DIR, item)):
                 artists.add(item)
                 
     # 2. Scan from database rows
@@ -337,8 +380,10 @@ def build_parser():
     subparsers.required = True
 
     # sync
-    p_sync = subparsers.add_parser("sync", help="Download/sync all pending tracks for an artist.")
-    p_sync.add_argument("artist", help="Artist name (must match folder name in MUSIC_DIR).").completer = artist_completer
+    p_sync = subparsers.add_parser("sync", help="Download/sync all pending tracks for an artist or playlist.")
+    p_sync.add_argument("artist", help="Artist or playlist name.").completer = artist_completer
+    p_sync.add_argument("-p", "--playlist", action="store_true",
+                        help="Target a playlist instead of an artist.")
     p_sync.add_argument("--threads", type=int, default=3, metavar="N",
                         help="Number of concurrent download threads (default: 3).")
     p_sync.add_argument("--format", default="m4a", metavar="FMT",
@@ -352,7 +397,9 @@ def build_parser():
         "bootstrap",
         help="Seed the database from tracklist without downloading.",
     )
-    p_boot.add_argument("artist", help="Artist name.").completer = artist_completer
+    p_boot.add_argument("artist", help="Artist or playlist name.").completer = artist_completer
+    p_boot.add_argument("-p", "--playlist", action="store_true",
+                        help="Target a playlist instead of an artist.")
     p_boot.add_argument(
         "--no-sync-delete",
         action="store_true",
@@ -361,26 +408,30 @@ def build_parser():
     p_boot.set_defaults(func=cmd_bootstrap)
 
     # status
-    p_status = subparsers.add_parser("status", help="Show track statuses for an artist.")
-    p_status.add_argument("artist", help="Artist name.").completer = artist_completer
+    p_status = subparsers.add_parser("status", help="Show track statuses for an artist or playlist.")
+    p_status.add_argument("artist", help="Artist or playlist name.").completer = artist_completer
+    p_status.add_argument("-p", "--playlist", action="store_true",
+                        help="Target a playlist instead of an artist.")
     p_status.add_argument("--show-failed", action="store_true",
                           help="Print details of all failed tracks.")
     p_status.set_defaults(func=cmd_status)
 
     # list
-    p_list = subparsers.add_parser("list", help="List all artists in the database.")
+    p_list = subparsers.add_parser("list", help="List all artists and playlists in the database.")
     p_list.set_defaults(func=cmd_list)
 
     # remove
     p_remove = subparsers.add_parser("remove", help="Remove tracks from the database.")
-    p_remove.add_argument("artist", help="Artist name.").completer = artist_completer
+    p_remove.add_argument("artist", help="Artist or playlist name.").completer = artist_completer
+    p_remove.add_argument("-p", "--playlist", action="store_true",
+                        help="Target a playlist instead of an artist.")
     grp = p_remove.add_mutually_exclusive_group(required=True)
     grp.add_argument("--track", metavar="TITLE",
                      help="Remove tracks whose title/query contains TITLE (case-insensitive).")
     grp.add_argument("--failed", action="store_true",
                      help="Remove all failed tracks.")
     grp.add_argument("--all", action="store_true",
-                     help="Remove ALL tracks for this artist from the DB (files on disk are untouched).")
+                     help="Remove ALL tracks for this artist/playlist from the DB (files on disk are untouched).")
     p_remove.set_defaults(func=cmd_remove)
 
     return parser

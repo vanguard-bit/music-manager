@@ -17,6 +17,13 @@ def get_db_connection():
     finally:
         conn.close()
 
+def migrate_database_schema(conn):
+    """Checks the database schema and upgrades columns if necessary (modular schema migration)."""
+    cursor = conn.execute("PRAGMA table_info(artists);")
+    columns = [row["name"] for row in cursor.fetchall()]
+    if "is_playlist" not in columns:
+        conn.execute("ALTER TABLE artists ADD COLUMN is_playlist INTEGER DEFAULT 0;")
+
 def init_db():
     from music_manager.config import setup_directories
     setup_directories()
@@ -27,6 +34,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT UNIQUE NOT NULL,
             sanitized_name TEXT NOT NULL,
+            is_playlist INTEGER DEFAULT 0,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
         """)
@@ -49,20 +57,39 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_artist_id ON tracks(artist_id);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_status ON tracks(status);")
         conn.commit()
+        
+        # Run schema migration dynamically to handle older databases
+        migrate_database_schema(conn)
+        conn.commit()
 
 def sanitize_artist_name(name):
     sanitized = re.sub(r'[^\w\s\-]', '_', name)
     return sanitized.strip()
 
-def get_or_create_artist(conn, name):
+def get_collection_dir(name, is_playlist=False):
+    """Resolves the collection directory dynamically depending on collection type."""
+    sanitized = sanitize_artist_name(name)
+    if is_playlist:
+        return os.path.join(MUSIC_DIR, "playlist", sanitized)
+    return os.path.join(MUSIC_DIR, sanitized)
+
+def get_or_create_collection(conn, name, is_playlist=False):
+    """Checks if collection exists in artists table; if not, inserts it with correct is_playlist flag."""
     cursor = conn.cursor()
     cursor.execute("SELECT id FROM artists WHERE name = ?", (name,))
     row = cursor.fetchone()
     if row:
         return row["id"]
     sanitized = sanitize_artist_name(name)
-    cursor.execute("INSERT INTO artists (name, sanitized_name) VALUES (?, ?)", (name, sanitized))
+    cursor.execute(
+        "INSERT INTO artists (name, sanitized_name, is_playlist) VALUES (?, ?, ?)",
+        (name, sanitized, 1 if is_playlist else 0)
+    )
     return cursor.lastrowid
+
+def get_or_create_artist(conn, name):
+    """Legacy wrapper for backwards-compatibility."""
+    return get_or_create_collection(conn, name, is_playlist=False)
 
 def upsert_track(conn, artist_id, spotify_uri, query, title, status, file_path=None):
     cursor = conn.cursor()
@@ -106,6 +133,7 @@ def get_all_artist_stats() -> list:
         cursor.execute(
             """
             SELECT a.name,
+                   a.is_playlist,
                    COUNT(t.id)                                                  AS total,
                    SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END)     AS completed,
                    SUM(CASE WHEN t.status = 'pending'   THEN 1 ELSE 0 END)     AS pending,
@@ -162,21 +190,22 @@ def extract_tracks_from_csv(csv_path):
         pass
     return tracks
 
-def bootstrap_artist(artist_name, sync_delete=False):
-    """Seed the database from the artist's tracklist file.
+def bootstrap_collection(name, is_playlist=False, sync_delete=False):
+    """Seed the database from the collection's tracklist file.
 
     Args:
-        artist_name:  Name of the artist (matches folder in MUSIC_DIR).
+        name:         Name of the collection (artist or playlist name).
+        is_playlist:  When True, targets the playlist subdirectory under MUSIC_DIR/playlist.
+                      When False (default), targets the root MUSIC_DIR directory.
         sync_delete:  When True, delete DB tracks whose query is no longer
                       present in the current tracklist (real sync behaviour).
                       When False (default), only upsert — never delete.
 
     Returns:
-        dict with keys 'upserted' and 'removed' (count of removed tracks,
-        always 0 when sync_delete=False).
+        dict with keys 'upserted' and 'removed'.
     """
     init_db()
-    artist_dir = os.path.join(MUSIC_DIR, artist_name)
+    artist_dir = get_collection_dir(name, is_playlist=is_playlist)
     if not os.path.exists(artist_dir):
         os.makedirs(artist_dir, exist_ok=True)
 
@@ -212,7 +241,7 @@ def bootstrap_artist(artist_name, sync_delete=False):
     with get_db_connection() as conn:
         # Wrap everything in a single SQLite transaction block
         with conn:
-            artist_id = get_or_create_artist(conn, artist_name)
+            artist_id = get_or_create_collection(conn, name, is_playlist=is_playlist)
 
             # ── Remove stale tracks (sync_delete mode) ─────────────────────
             if sync_delete:
@@ -306,3 +335,7 @@ def bootstrap_artist(artist_name, sync_delete=False):
                 upsert_track(conn, artist_id, None, track, title, status, file_path)
 
     return {"upserted": len(tracks), "removed": removed}
+
+def bootstrap_artist(artist_name, sync_delete=False):
+    """Legacy wrapper for backwards-compatibility."""
+    return bootstrap_collection(artist_name, is_playlist=False, sync_delete=sync_delete)

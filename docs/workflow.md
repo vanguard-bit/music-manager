@@ -15,6 +15,7 @@ A step-by-step guide to every task you'd do with Music Manager.
 7. [Using the interactive TUI](#7-using-the-interactive-tui)
 8. [Cookies and rate limits](#8-cookies-and-rate-limits)
 9. [Resetting an artist](#9-resetting-an-artist)
+10. [Syncing playlists and space-saving hardlinks](#10-syncing-playlists-and-space-saving-hardlinks)
 
 ---
 
@@ -132,7 +133,7 @@ Deletes everything from the DB **and** from disk. The artist folder itself remai
 
 ## 5. Inspecting library status
 
-### Overview of all artists
+### Overview of all artists and playlists
 
 ```bash
 python main.py list
@@ -145,36 +146,22 @@ python main.py list
 │ Sabrina Carpenter       42       40         1      1  │
 │ Taylor Swift            89       89         0      0  │
 ╰───────────────────────────────────────────────────────╯
+
+╭───────────────────────────────────────────────────────╮
+│ Music Manager — Playlists                             │
+│ Playlist             Total   ✓ Done   ⏳ Pending  ✗  │
+│ Chill Hits             120      120         0      0  │
+╰───────────────────────────────────────────────────────╯
 ```
 
-### Status for a single artist
+### Status for a single collection
 
 ```bash
+# Get status of an artist
 python main.py status "Sabrina Carpenter"
-```
 
-```
-╭──────────────────────────────────────────╮
-│ Track Status — Sabrina Carpenter         │
-│ Status      Count   % of total           │
-│ completed      40       95.2%            │
-│ failed          1        2.4%            │
-│ pending         1        2.4%            │
-│ Total          42         100%           │
-╰──────────────────────────────────────────╯
-```
-
-### See why tracks failed
-
-```bash
-python main.py status "Sabrina Carpenter" --show-failed
-```
-
-```
-┌──────────────────────────────────┬──────────────────────────┐
-│ Query                            │ Reason                   │
-│ Sabrina Carpenter - Bad For Me   │ yt-dlp returned exit 1   │
-└──────────────────────────────────┴──────────────────────────┘
+# Get status of a playlist
+python main.py status "Chill Hits" --playlist
 ```
 
 ---
@@ -214,8 +201,8 @@ The TUI is a keyboard-driven browser for your whole library.
 
 | Screen | What you see | Keys |
 |--------|-------------|------|
-| Artist list | All artists with completion stats | `1`–`N` to select, `q` to quit |
-| Artist detail | All tracks with per-track status | `s` sync, `b` back, `q` quit |
+| Collections list | Separated into Artists and Playlists | `1`–`N` to select, `q` to quit |
+| Collection detail | All tracks with per-track status | `s` sync, `b` back, `q` quit |
 | Sync | Thread count prompt → live download output | runs `sync` inline |
 
 **First run (empty database):**
@@ -268,11 +255,39 @@ python main.py bootstrap "Sabrina Carpenter"
 python main.py sync "Sabrina Carpenter"
 ```
 
-**Change the tracklist entirely:**
+---
+
+## 10. Syncing playlists and space-saving hardlinks
+
+**Goal:** Download a custom Spotify playlist and save local disk space by link-sharing audio files already stored in your regular artist library.
+
+### Step 1: Set up the playlist tracklist
+
+Create a subdirectory under `MUSIC_DIR/playlist/` with your playlist's name. Place a `tracks.txt` or `playlist.csv` (Spotify export) inside it:
+
+```
+/mnt/hdd/music/
+├── playlist/
+│   └── Chill Hits/
+│       └── tracks.txt         ← place your playlist tracklist here
+```
+
+### Step 2: Seed the playlist database entry
 
 ```bash
-# Replace playlist.csv with the new one, then:
-python main.py sync "Sabrina Carpenter"
-# Tracks removed from CSV → deleted from DB
-# New tracks in CSV → inserted as pending → downloaded
+python main.py bootstrap "Chill Hits" --playlist
 ```
+
+This seeds the playlist track list into the SQLite database isolated from other regular artists.
+
+### Step 3: Trigger the sync with instant deduplication
+
+```bash
+python main.py sync "Chill Hits" --playlist
+```
+
+When you trigger the sync command on a playlist:
+1. **Deduplication Lookup:** Music Manager checks if a track in the playlist is already marked as completed anywhere else in the database (e.g. under `Sabrina Carpenter/Espresso.m4a`).
+2. **Instant Hardlinking:** If a physical match is found, Music Manager creates a **hardlink** from `Sabrina Carpenter/Espresso.m4a` to `playlist/Chill Hits/Espresso.m4a` (it links the sidecar `.lrc` file as well!).
+3. **Zero Disk Space:** Hardlinks share the exact same sectors on disk, taking **zero additional disk space**! If you edit/delete one copy, the other remains perfectly intact.
+4. **Fast Downloads:** Any songs already in your library are linked instantly in under a microsecond, bypassing `yt-dlp` completely. Music Manager will only download the remaining tracks that are completely new to your library!

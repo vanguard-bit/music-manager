@@ -24,7 +24,41 @@ def safe_print(*args, **kwargs):
         console.print(*args, **kwargs)
 
 
-def download_single_track(track_query, artist_dir, cookies_from_browser=None, audio_format="m4a", index=1, total=1):
+def deduplicate_by_hardlink(expected_path, completed_cache, title):
+    """Checks the in-memory completed_cache for title matching, and creates a hardlink if found.
+
+    Returns:
+        (success, resolved_cached_path)
+    """
+    if not completed_cache:
+        return False, None
+    key = title.lower().strip()
+    if key in completed_cache:
+        cached_path = completed_cache[key]
+        if cached_path and os.path.exists(cached_path):
+            try:
+                # Ensure the parent directory exists
+                os.makedirs(os.path.dirname(expected_path), exist_ok=True)
+                # Create the hardlink
+                if os.path.exists(expected_path):
+                    os.remove(expected_path)
+                os.link(cached_path, expected_path)
+                
+                # Also link the .lrc file if it exists
+                cached_lrc = os.path.splitext(cached_path)[0] + ".lrc"
+                expected_lrc = os.path.splitext(expected_path)[0] + ".lrc"
+                if os.path.exists(cached_lrc):
+                    if os.path.exists(expected_lrc):
+                        os.remove(expected_lrc)
+                    os.link(cached_lrc, expected_lrc)
+                    
+                return True, cached_path
+            except Exception:
+                pass
+    return False, None
+
+
+def download_single_track(track_query, artist_dir, cookies_from_browser=None, audio_format="m4a", index=1, total=1, completed_cache=None, artist_id=None):
     """
     Downloads a single track using yt-dlp.
     Checks the SQLite database and filesystem first to skip already downloaded or canonical files.
@@ -39,7 +73,10 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
         from music_manager.database import get_db_connection
         with get_db_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT status, file_path FROM tracks WHERE query = ?", (track_query,))
+            if artist_id is not None:
+                cursor.execute("SELECT status, file_path FROM tracks WHERE artist_id = ? AND query = ?", (artist_id, track_query))
+            else:
+                cursor.execute("SELECT status, file_path FROM tracks WHERE query = ?", (track_query,))
             row = cursor.fetchone()
             if row and row["status"] == "completed" and row["file_path"] and os.path.exists(row["file_path"]):
                 safe_print(f"[{index}/{total}] [bold yellow]Skipping download (database shows completed):[/bold yellow] {track_query}")
@@ -51,6 +88,13 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
     artist, title = parse_track_query(track_query)
     output_stem = sanitize_filename(title or track_query)
     expected_path = os.path.join(artist_dir, f"{output_stem}.{audio_format}")
+
+    # 1.5 Try hardlink deduplication from the completed tracks cache
+    if completed_cache:
+        success, linked_path = deduplicate_by_hardlink(expected_path, completed_cache, title or track_query)
+        if success:
+            safe_print(f"[{index}/{total}] [bold green]Linked from cache (disk space saved!):[/bold green] {track_query}")
+            return True, expected_path, True
 
     # 2. Check if the canonical embedded file already exists on the filesystem
     if audio_format == "m4a":
@@ -147,36 +191,52 @@ def embed_track_task(track_id, audio_path, artist, title):
         raise e
 
 
-def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", threads=3):
+def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", threads=3, is_playlist=False):
     """
-    Executes the concurrent download queue process for an artist.
+    Executes the concurrent download queue process for an artist or playlist.
     
-    1. Bootstraps the artist tracks into the SQLite database first.
+    1. Bootstraps the collection tracks into the SQLite database first.
     2. Resolves the artist_id from the database.
     3. Queries the SQLite database for all tracks with status != 'completed'.
     4. Runs concurrent downloads using a ThreadPoolExecutor (max workers = threads) and a separate executor for metadata embedding.
     5. Cleans up the artist folder at the end of the sync process.
     """
-    from music_manager.database import bootstrap_artist, get_db_connection, get_or_create_artist
-
+    from music_manager.database import bootstrap_collection, get_db_connection, get_or_create_collection, get_collection_dir
+ 
     # 1. Bootstrap artist tracks (true sync: add new + remove stale)
-    result = bootstrap_artist(artist_name, sync_delete=True)
+    result = bootstrap_collection(artist_name, is_playlist=is_playlist, sync_delete=True)
     removed = result.get("removed", 0)
     if removed:
         safe_print(f"[dim]Removed {removed} track(s) no longer in tracklist.[/dim]")
-
+ 
     # 2. Resolve artist_id from database
-    artist_dir = os.path.join(MUSIC_DIR, artist_name)
+    artist_dir = get_collection_dir(artist_name, is_playlist=is_playlist)
     os.makedirs(artist_dir, exist_ok=True)
-
+ 
     with get_db_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT id, sanitized_name FROM artists WHERE name = ?", (artist_name,))
+        cursor.execute("SELECT id FROM artists WHERE name = ?", (artist_name,))
         row = cursor.fetchone()
         if row:
             artist_id = row["id"]
         else:
-            artist_id = get_or_create_artist(conn, artist_name)
+            artist_id = get_or_create_collection(conn, artist_name, is_playlist=is_playlist)
+ 
+    # Build completed tracks cache mapping lowercase title and query to physical file path
+    completed_cache = {}
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT query, title, file_path FROM tracks WHERE status = 'completed' AND file_path IS NOT NULL")
+            for r in cursor.fetchall():
+                fp = r["file_path"]
+                if fp:
+                    if r["title"]:
+                        completed_cache[r["title"].lower().strip()] = fp
+                    if r["query"]:
+                        completed_cache[r["query"].lower().strip()] = fp
+    except Exception:
+        pass
 
     # 3. Query the SQLite database for all tracks with status != 'completed'
     with get_db_connection() as conn:
@@ -186,24 +246,24 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
             (artist_id,)
         )
         pending_tracks = [dict(r) for r in cursor.fetchall()]
-
+ 
     if not pending_tracks:
-        safe_print(f"No pending tracks to download for artist '{artist_name}'.")
+        safe_print(f"No pending tracks to download for collection '{artist_name}'.")
         cleanup_artist_dir(artist_dir, audio_ext=audio_format)
         return True
-
+ 
     safe_print(
         f"\nStarting concurrent downloads for {len(pending_tracks)} pending tracks "
         f"via yt-dlp using {threads} threads...\n"
     )
-
+ 
     # 4. Runs concurrent downloads and separate executor for metadata embedding
     with ThreadPoolExecutor(max_workers=threads) as download_executor, \
          ThreadPoolExecutor(max_workers=1) as embed_executor:
-
+ 
         download_futures = {}
         embed_futures = []
-
+ 
         total = len(pending_tracks)
         for i, track in enumerate(pending_tracks, 1):
             future = download_executor.submit(
@@ -213,7 +273,9 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
                 cookies_from_browser=cookies_from_browser,
                 audio_format=audio_format,
                 index=i,
-                total=total
+                total=total,
+                completed_cache=completed_cache,
+                artist_id=artist_id
             )
             download_futures[future] = track
 

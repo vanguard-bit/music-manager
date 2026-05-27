@@ -180,3 +180,72 @@ def test_download_failures_recorded_in_db(mock_env):
             assert row["status"] == "failed"
             assert row["file_path"] is None
             assert "Download failed" in row["failure_reason"]
+
+
+def test_downloader_hardlinks_duplicates(mock_env):
+    """
+    Verify that when a track already exists as a completed file in the library,
+    syncing a playlist containing that track will automatically hardlink the file
+    instead of triggering a yt-dlp download.
+    """
+    music_dir = mock_env["music_dir"]
+    
+    # 1. Set up regular artist collection
+    artist_dir = music_dir / "Lana Del Rey"
+    artist_dir.mkdir(parents=True, exist_ok=True)
+    (artist_dir / "tracks.txt").write_text("Lana Del Rey - Born To Die\n")
+    
+    # Create the files on disk for the artist
+    audio_path = artist_dir / "Born To Die.m4a"
+    audio_path.write_bytes(b"audio_bytes_original")
+    lrc_path = artist_dir / "Born To Die.lrc"
+    lrc_path.write_bytes(b"lyrics_bytes_original")
+    
+    # Mark it as completed in database for the artist
+    from music_manager.database import get_db_connection, bootstrap_collection
+    bootstrap_collection("Lana Del Rey", is_playlist=False)
+    with get_db_connection() as conn:
+        with conn:
+            conn.execute(
+                "UPDATE tracks SET status = 'completed', file_path = ?, title = 'Born To Die' WHERE query = ?",
+                (str(audio_path), "Lana Del Rey - Born To Die")
+            )
+            
+    # 2. Set up the playlist collection
+    playlist_dir = music_dir / "playlist" / "Chill Hits"
+    playlist_dir.mkdir(parents=True, exist_ok=True)
+    (playlist_dir / "tracks.txt").write_text("Lana Del Rey - Born To Die\n")
+    
+    # 3. Trigger sync for the playlist using a mocked subprocess.run to be absolutely sure it's not called
+    with patch("subprocess.run") as mock_run:
+        from music_manager.downloader import run_yt_download
+        success = run_yt_download("Chill Hits", is_playlist=True)
+        assert success is True
+        
+        # Verify subprocess.run was NEVER called because we hardlinked instead
+        assert mock_run.call_count == 0
+        
+        # Verify that the hardlinked files were created inside the playlist directory
+        expected_audio = playlist_dir / "Born To Die.m4a"
+        expected_lrc = playlist_dir / "Born To Die.lrc"
+        
+        assert expected_audio.exists()
+        assert expected_lrc.exists()
+        assert expected_audio.read_bytes() == b"audio_bytes_original"
+        assert expected_lrc.read_bytes() == b"lyrics_bytes_original"
+        
+        # Verify both paths are indeed hardlinks of each other (they share the same inode!)
+        assert os.stat(audio_path).st_ino == os.stat(expected_audio).st_ino
+        assert os.stat(lrc_path).st_ino == os.stat(expected_lrc).st_ino
+        
+        # Check SQLite DB to confirm status is completed and file_path points to the playlist directory
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT status, file_path FROM tracks t JOIN artists a ON t.artist_id = a.id WHERE a.name = ? AND a.is_playlist = 1",
+                ("Chill Hits",)
+            )
+            row = cursor.fetchone()
+            assert row is not None
+            assert row["status"] == "completed"
+            assert row["file_path"] == str(expected_audio)

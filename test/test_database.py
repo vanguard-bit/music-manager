@@ -268,3 +268,61 @@ def test_bootstrap_preserves_completed_after_itunes_rename(tmp_path):
             assert row["status"] == "completed", \
                 "bootstrap must not downgrade a completed track when the file still exists"
             assert row["file_path"] == str(divergent_file)
+
+
+def test_database_auto_schema_upgrade(tmp_path):
+    test_db_path = tmp_path / "legacy_music_manager.db"
+    
+    # 1. Create a legacy database manually without the is_playlist column
+    conn = sqlite3.connect(str(test_db_path))
+    try:
+        conn.execute("""
+        CREATE TABLE artists (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            sanitized_name TEXT NOT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        """)
+        conn.execute("""
+        CREATE TABLE tracks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            artist_id INTEGER NOT NULL,
+            spotify_uri TEXT UNIQUE,
+            query TEXT NOT NULL,
+            title TEXT NOT NULL,
+            album TEXT,
+            file_path TEXT,
+            status TEXT NOT NULL,
+            failure_reason TEXT,
+            last_attempt DATETIME,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (artist_id) REFERENCES artists(id) ON DELETE CASCADE
+        );
+        """)
+        # Insert a dummy legacy artist
+        conn.execute("INSERT INTO artists (name, sanitized_name) VALUES ('Lana Del Rey', 'Lana_Del_Rey');")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 2. Run migrate_database_schema on this connection and verify columns
+    from music_manager.database import migrate_database_schema, get_db_connection
+    
+    # We patch DB_PATH so get_db_connection goes to our test database
+    with patch("music_manager.database.DB_PATH", str(test_db_path)):
+        with get_db_connection() as test_conn:
+            # Run schema migration
+            migrate_database_schema(test_conn)
+            test_conn.commit()
+            
+            # Check table info
+            cursor = test_conn.execute("PRAGMA table_info(artists);")
+            columns = [row["name"] for row in cursor.fetchall()]
+            assert "is_playlist" in columns
+            
+            # Check default value
+            cursor = test_conn.execute("SELECT name, is_playlist FROM artists WHERE name = 'Lana Del Rey';")
+            row = cursor.fetchone()
+            assert row["name"] == "Lana Del Rey"
+            assert row["is_playlist"] == 0

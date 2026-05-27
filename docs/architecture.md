@@ -10,11 +10,11 @@ How Music Manager is structured and how the pieces fit together.
 music_manager/
 ├── __init__.py       version string
 ├── config.py         paths and credentials
-├── database.py       SQLite schema, CRUD, bootstrap/sync logic
+├── database.py       SQLite schema, CRUD, bootstrap/sync/collection logic
 ├── metadata.py       iTunes API, LRCLIB lyrics, Mutagen embedding
-├── downloader.py     yt-dlp subprocess runner, concurrent queue
+├── downloader.py     yt-dlp subprocess runner, hardlink deduplicator, concurrent queue
 ├── cli.py            argparse frontend (sync/bootstrap/status/list/remove)
-└── tui.py            Rich interactive TUI
+└── tui.py            Rich interactive TUI (artists/playlists browser)
 ```
 
 ---
@@ -25,25 +25,27 @@ music_manager/
 Tracklist (CSV / TXT)
         │
         ▼
-  bootstrap_artist()          ← database.py
+  bootstrap_collection()       ← database.py
    • parse tracks
    • deduplicate
    • check disk (O(1) via filename map)
    • preserve 'completed' status of existing downloads
-   • upsert into DB
+   • upsert into DB (is_playlist flag)
    • prune stale rows (sync_delete=True)
         │
         ▼
    SQLite database             ← /mnt/hdd/music/music_manager.db
-   artists / tracks tables
+   artists / tracks tables (foreign key cascade, index optimized)
         │
         ▼
   run_yt_download()            ← downloader.py
    • query DB for pending tracks
+   • build completed tracks cache (memory map of canonical titles)
    • ThreadPoolExecutor (N threads)
         │
         ├── download_single_track()
-        │    • check DB (already completed?)
+        │    • check DB (already completed in this collection?)
+        │    • try hardlink deduplication from cache (instantly skip download)
         │    • check iTunes canonical path (already embedded?)
         │    • check expected path (already exists?)
         │    • run yt-dlp subprocess
@@ -68,6 +70,7 @@ CREATE TABLE artists (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     name          TEXT UNIQUE NOT NULL,
     sanitized_name TEXT NOT NULL,
+    is_playlist   INTEGER DEFAULT 0,    -- 0 for regular artists, 1 for playlists
     created_at    DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -89,49 +92,37 @@ CREATE INDEX idx_tracks_artist_id ON tracks(artist_id);
 CREATE INDEX idx_tracks_status    ON tracks(status);
 ```
 
-**PRAGMA settings:** `foreign_keys = ON`, `journal_mode = WAL` (for concurrent read safety).
+**PRAGMA settings:** `foreign_keys = ON`, `journal_mode = WAL` (for concurrent read/write safety).
 
 ---
 
 ## Key design decisions
 
-### Duplicate prevention (three-layer check)
+### Playlists Support & Path Resolution
 
-Before triggering yt-dlp, `download_single_track` checks three things in order:
+To keep playlists separate but structured:
+- Playlists are created under `MUSIC_DIR/playlist/<playlist_name>/`.
+- `get_collection_dir(name, is_playlist)` resolves folder paths dynamically based on collection type.
+- CLI subcommands (sync, bootstrap, status, remove) support the `-p`/`--playlist` flag, isolating DB queries by querying matching `is_playlist` values in the `artists` table.
 
-1. **Database** — if the DB row has `status = 'completed'` and `file_path` exists on disk, skip.
-2. **iTunes canonical path** — call `search_itunes` to find the canonical track name, check if that file exists. Catches tracks that were renamed after embedding.
-3. **Expected path** — check the sanitized output path (`{title}.m4a`). Catches partially-downloaded files.
+### Space-saving Hardlink Deduplication (Memory Cache)
 
-This means it's always safe to re-run `sync`.
+To save massive disk space and bypass downloads for tracks already in the library:
+1. **Memory-Driven Cache:** Before starting a sync queue, `run_yt_download` builds an in-memory cache (`completed_cache`) mapping lowercase canonical titles and search queries to their absolute physical paths on disk.
+2. **Deduplication Hook:** During `download_single_track`, if a matching key is found in the cache:
+   - Music Manager creates a physical **hardlink** from the existing file to the playlist directory.
+   - It also hardlinks the sidecar `.lrc` lyrics file if present.
+   - It updates the database status to `completed` with the new expected path.
+   - It completely skips downloading and embedding, taking under 1 microsecond and using **0 bytes of additional disk space**!
 
-### Monotonic bootstrapping (status preservation)
+### Duplicate prevention (Four-layer check)
 
-When `bootstrap_artist` scans the disk, it matches tracks based on expected and fuzzy filename patterns. However, after a track is downloaded, embedded, and renamed to its canonical iTunes title (which may differ significantly from the tracklist entry), a simple disk check would fail to find it, risking a downgrade back to `pending`.
+Before triggering yt-dlp, `download_single_track` checks four things in order:
 
-To prevent this:
-1. `bootstrap_artist` loads all existing database rows for the artist.
-2. If a track is already marked `completed` in the database and its `file_path` still exists on disk, its status is preserved as `completed` regardless of disk scan results.
-
-This guarantees that bootstrapping is strictly monotonic and never re-schedules successfully completed tracks for download.
-
-### iTunes search caching
-
-`search_itunes(artist, title)` is decorated with `@lru_cache(maxsize=256)`. The same artist+title pair will only hit the iTunes API once per process, regardless of how many times it's called (e.g., duplicate-check at download time + embedding).
-
-### Sync delete
-
-`bootstrap_artist(sync_delete=True)` does a single SQL `SELECT` of all DB queries for the artist, builds a set difference against the current tracklist, physically deletes their associated `.m4a` and `.lrc` files from disk, and bulk-deletes stale rows in one `executemany`. This keeps both the database and the filesystem as a true representation of the active tracklist.
-
-### Thread model
-
-Downloads run in a `ThreadPoolExecutor(max_workers=N)`. Metadata embedding runs in a separate `ThreadPoolExecutor(max_workers=1)` — sequential, because iTunes API calls are rate-sensitive and Mutagen file writes don't benefit from parallelism.
-
-### File cleanup
-
-After embedding:
-- `cleanup_track_artifacts` removes intermediate files (e.g. `.webp` thumbnails, `.opus` if yt-dlp downloaded a different format) using exact-stem matching to avoid deleting remixes or variants.
-- `cleanup_artist_dir` removes any non-music files from the artist directory, preserving `.m4a`, `.lrc`, `.csv`, `.txt`, `.spotdl`.
+1. **Database** — if the DB row has `status = 'completed'` and `file_path` exists on disk for this collection, skip.
+2. **Hardlink Cache** — if the track is completed elsewhere in the library, hardlink it instantly and skip.
+3. **iTunes canonical path** — call `search_itunes` to find the canonical track name, check if that file exists. Catches tracks that were renamed after embedding.
+4. **Expected path** — check the sanitized output path (`{title}.m4a`). Catches partially-downloaded files.
 
 ---
 

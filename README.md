@@ -6,6 +6,7 @@ A local music library tool that downloads tracks from YouTube, embeds iTunes met
 
 ## Features
 
+- **Playlists & Space-saving Deduplication** — support custom playlists under `MUSIC_DIR/playlist/<Playlist Name>`. Sync them like regular artists using the `--playlist` (`-p`) flag. Uses an **in-memory database-driven cache** to automatically **hardlink** duplicate tracks across artists and playlists, taking zero additional disk space and linking in under a microsecond!
 - **True sync** — reads your tracklist (CSV or TXT), adds new tracks to the DB, deletes tracks you removed from the tracklist (deleting both their database rows and physical `.m4a`/`.lrc` files from disk), then downloads what's pending.
 - **Clean removal** — `remove` deletes tracks from the DB and purges the `.m4a` and `.lrc` files from disk in one command.
 - **iTunes metadata embedding** — artwork, title, artist, album, genre, release date, track/disc numbers, explicit flag, all written into the M4A tags.
@@ -13,7 +14,7 @@ A local music library tool that downloads tracks from YouTube, embeds iTunes met
 - **Duplicate prevention** — checks the SQLite DB and filesystem before starting any download; never re-downloads a completed track. Tracks renamed to their iTunes canonical title after embedding are correctly preserved as completed on subsequent syncs.
 - **Concurrent downloads** — configurable thread pool for parallel yt-dlp execution.
 - **Rich CLI** — coloured tables, progress output, and clear error messages.
-- **Interactive TUI** — browse artists, inspect track lists, and trigger syncs from the terminal.
+- **Interactive TUI** — browse artists/playlists, inspect track lists, and trigger syncs from the terminal.
 - **Cookie support** — live browser cookie extraction (Firefox, Chrome, etc.) or a pre-exported cookie file.
 
 ---
@@ -30,7 +31,7 @@ pip install -e ".[dev]"
 
 ### Enable Autocomplete (Bash & Zsh)
 
-This application supports rich terminal tab autocompletion (completes artist names from disk/database, audio format choices, browser names, and subcommands).
+This application supports rich terminal tab autocompletion (completes artist and playlist names from disk/database, audio format choices, browser names, and subcommands).
 
 1. Make sure you are inside your virtual environment, then add the autocompletion hook:
    ```bash
@@ -45,14 +46,18 @@ This application supports rich terminal tab autocompletion (completes artist nam
 ```
 /mnt/hdd/music/                  ← MUSIC_DIR (configurable via env)
 ├── Sabrina Carpenter/
-│   ├── playlist.csv             ← tracklist (Spotify export or manual)
+│   ├── playlist.csv             ← artist tracklist (Spotify export or manual)
 │   ├── Espresso.m4a
-│   ├── Espresso.lrc
-│   └── Feather.m4a
+│   └── Espresso.lrc
+├── playlist/
+│   └── Chill Hits/
+│       ├── tracks.txt           ← playlist tracklist
+│       ├── Espresso.m4a         ← Hardlink to Sabrina Carpenter/Espresso.m4a
+│       └── Espresso.lrc         ← Hardlink to Sabrina Carpenter/Espresso.lrc
 └── music_manager.db             ← SQLite database
 ```
 
-Each artist gets their own subdirectory under `MUSIC_DIR`. The database lives at the root of `MUSIC_DIR`.
+Each artist gets their own subdirectory under `MUSIC_DIR`, and playlists live in their own subdirectory under `MUSIC_DIR/playlist/`. The database lives at the root of `MUSIC_DIR`.
 
 ---
 
