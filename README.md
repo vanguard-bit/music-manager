@@ -1,0 +1,81 @@
+# Music Manager
+
+A local music library tool that downloads tracks from YouTube, embeds iTunes metadata, fetches synced lyrics, and keeps everything organised in a SQLite database.
+
+---
+
+## Features
+
+- **True sync** — reads your tracklist (CSV or TXT), adds new tracks to the DB, removes ones you deleted, then downloads what's pending.
+- **iTunes metadata embedding** — artwork, title, artist, album, genre, release date, track/disc numbers, explicit flag, all written into the M4A tags.
+- **Synced lyrics** — fetches timestamped `.lrc` lyrics from LRCLIB and embeds them into the file.
+- **Duplicate prevention** — checks the SQLite DB and filesystem before starting any download; never re-downloads a completed track.
+- **Concurrent downloads** — configurable thread pool for parallel yt-dlp execution.
+- **Rich CLI** — coloured tables, progress output, and clear error messages.
+- **Interactive TUI** — browse artists, inspect track lists, and trigger syncs from the terminal.
+- **Cookie support** — live browser cookie extraction (Firefox, Chrome, etc.) or a pre-exported cookie file.
+
+---
+
+## Quick start
+
+```bash
+# Install (editable, with dev tools)
+pip install -e ".[dev]"
+
+# Or with uv
+uv pip install -e ".[dev]"
+```
+
+---
+
+## Directory layout
+
+```
+/mnt/hdd/music/                  ← MUSIC_DIR (configurable via env)
+├── Sabrina Carpenter/
+│   ├── playlist.csv             ← tracklist (Spotify export or manual)
+│   ├── Espresso.m4a
+│   ├── Espresso.lrc
+│   └── Feather.m4a
+└── music_manager.db             ← SQLite database
+```
+
+Each artist gets their own subdirectory under `MUSIC_DIR`. The database lives at the root of `MUSIC_DIR`.
+
+---
+
+## Tracklist formats
+
+Place **one** tracklist file inside the artist folder before running `bootstrap` or `sync`.
+
+| Format | Detection | Example content |
+|--------|-----------|-----------------|
+| `.csv` | Auto-detected by column headers (`Track Name`, `Artist Name(s)`) | Spotify playlist export |
+| `tracks.txt` | Fallback if no CSV found | `Sabrina Carpenter - Feather` |
+
+The CSV parser handles Spotify exports natively. For any other CSV, it falls back to columns `[3]` (artist) and `[1]` (title).
+
+---
+
+## Configuration
+
+All paths can be overridden with environment variables or a `.env` file at the project root.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `MUSIC_DIR` | `/mnt/hdd/music` | Root directory for all artist folders and the database |
+| `DB_PATH` | `$MUSIC_DIR/music_manager.db` | SQLite database path |
+| `COOKIES_PATH` | `<project>/songs/ytcookies.txt` | Path to a yt-dlp Netscape cookie file |
+| `SPOTIFY_CLIENT_ID` | — | Spotify API credentials (optional) |
+| `SPOTIFY_CLIENT_SECRET` | — | Spotify API credentials (optional) |
+
+---
+
+## Documentation
+
+| Document | Contents |
+|----------|---------|
+| [workflow.md](workflow.md) | Full step-by-step usage guide |
+| [architecture.md](architecture.md) | Module design and data flow |
+| [cli-reference.md](cli-reference.md) | All commands, flags, and examples |
