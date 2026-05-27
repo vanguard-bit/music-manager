@@ -61,3 +61,40 @@ def test_crud_helpers(tmp_path):
             pending_after = get_pending_tracks(conn, artist_id)
             assert len(pending_after) == 0
 
+def test_bootstrap_artist(tmp_path):
+    # Override config DB_PATH and MUSIC_DIR for isolation
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+    
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+         
+        from music_manager.database import init_db, get_db_connection, bootstrap_artist, get_pending_tracks
+        
+        artist_dir = test_music_dir / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+        
+        # Create a dummy tracks.txt with two songs
+        tracks_txt = artist_dir / "tracks.txt"
+        tracks_txt.write_text("Lana Del Rey - Born To Die\nLana Del Rey - Video Games\n")
+        
+        # 1 song is present on disk, 1 is missing
+        (artist_dir / "Born To Die.m4a").write_text("audio")
+        
+        bootstrap_artist("Lana Del Rey")
+        
+        with get_db_connection() as conn:
+            # Assert 2 rows inserted
+            cursor = conn.cursor()
+            cursor.execute("SELECT count(*) as count FROM tracks")
+            assert cursor.fetchone()["count"] == 2
+            
+            # Assert pending tracks
+            pending = get_pending_tracks(conn, 1)
+            assert len(pending) == 1
+            assert pending[0]["title"] == "Video Games"
+            assert pending[0]["status"] == "pending"
+
+

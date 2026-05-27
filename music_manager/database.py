@@ -90,3 +90,105 @@ def get_pending_tracks(conn, artist_id):
     cursor.execute("SELECT * FROM tracks WHERE artist_id = ? AND status != 'completed'", (artist_id,))
     return [dict(row) for row in cursor.fetchall()]
 
+import glob
+import csv
+
+def parse_track_query(track):
+    if " - " in track:
+        artist, title = track.split(" - ", 1)
+        return artist.strip(), title.strip()
+    return "", track.strip()
+
+def sanitize_filename(name):
+    cleaned = re.sub(r'[<>:"/\\|?*]', "_", name)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or "track"
+
+def extract_tracks_from_csv(csv_path):
+    tracks = []
+    try:
+        with open(csv_path, "r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            headers = reader.fieldnames
+            if not headers:
+                return []
+            track_key = None
+            artist_key = None
+            for h in headers:
+                h_lower = h.lower()
+                if "track name" in h_lower or h_lower == "title" or h_lower == "track":
+                    track_key = h
+                elif "artist name" in h_lower or h_lower == "artist" or "artist(s)" in h_lower:
+                    artist_key = h
+            if track_key and artist_key:
+                for row in reader:
+                    track_name = row.get(track_key)
+                    artist_name = row.get(artist_key)
+                    if track_name and artist_name:
+                        tracks.append(f"{artist_name.strip()} - {track_name.strip()}")
+            else:
+                f.seek(0)
+                next(f)
+                fallback_reader = csv.reader(f)
+                for row in fallback_reader:
+                    if len(row) > 3:
+                        tracks.append(f"{row[3].strip()} - {row[1].strip()}")
+    except Exception:
+        pass
+    return tracks
+
+def bootstrap_artist(artist_name):
+    init_db()
+    artist_dir = os.path.join(MUSIC_DIR, artist_name)
+    if not os.path.exists(artist_dir):
+        os.makedirs(artist_dir, exist_ok=True)
+
+    # Extract tracks from any available CSV or tracks.txt
+    tracks = []
+    csv_files = glob.glob(os.path.join(artist_dir, "*.csv"))
+    if csv_files:
+        tracks = extract_tracks_from_csv(csv_files[0])
+    else:
+        tracks_file = os.path.join(artist_dir, "tracks.txt")
+        if os.path.exists(tracks_file):
+            with open(tracks_file, "r", encoding="utf-8") as f:
+                tracks = [line.strip() for line in f if line.strip()]
+
+    # Deduplicate tracks preserving order
+    seen = set()
+    deduped = []
+    for t in tracks:
+        if t not in seen:
+            seen.add(t)
+            deduped.append(t)
+    tracks = deduped
+
+    with get_db_connection() as conn:
+        artist_id = get_or_create_artist(conn, artist_name)
+        
+        # Match files on disk
+        for track in tracks:
+            artist, title = parse_track_query(track)
+            output_stem = sanitize_filename(title or track)
+            expected_path = os.path.join(artist_dir, f"{output_stem}.m4a")
+            
+            file_path = None
+            status = "pending"
+            
+            if os.path.exists(expected_path) and os.path.getsize(expected_path) > 0:
+                status = "completed"
+                file_path = expected_path
+            else:
+                # We will add an option to query iTunes later, but for bootstrapping
+                # if any file matches the sanitized expected path, it is completed.
+                # Let's also check if there is any file ending with .m4a that matches the title
+                if os.path.exists(artist_dir):
+                    for filename in os.listdir(artist_dir):
+                        if filename.endswith(".m4a") and sanitize_filename(title).lower() in filename.lower():
+                            status = "completed"
+                            file_path = os.path.join(artist_dir, filename)
+                            break
+            
+            upsert_track(conn, artist_id, None, track, title, status, file_path)
+
+
