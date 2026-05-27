@@ -263,9 +263,20 @@ def cmd_status(args):
         "failed": "red",
     }
 
+    completed_cnt = 0
+    pending_cnt = 0
+    failed_cnt = 0
+
     for r in rows:
         status = r["status"]
         cnt = r["cnt"]
+        if status == "completed":
+            completed_cnt = cnt
+        elif status == "pending":
+            pending_cnt = cnt
+        elif status == "failed":
+            failed_cnt = cnt
+
         pct = f"{cnt / total * 100:.1f}%" if total else "—"
         color = status_colors.get(status, "white")
         table.add_row(f"[{color}]{status}[/{color}]", str(cnt), pct)
@@ -275,7 +286,17 @@ def cmd_status(args):
 
     console.print()
     console.print(table)
-    console.print()
+    
+    if total:
+        comp_pct = (completed_cnt / total) * 100
+        bar_width = 30
+        filled = int((completed_cnt / total) * bar_width)
+        bar = "[green]█[/green]" * filled + "[dim]█[/dim]" * (bar_width - filled)
+        
+        console.print(f" [bold]Completion Status:[/bold] {bar} [bold green]{comp_pct:.1f}%[/bold green]")
+        console.print(f" [dim]Downloaded: {completed_cnt} | Pending: {pending_cnt} | Failed: {failed_cnt} | Total: {total}[/dim]\n")
+        if failed_cnt > 0:
+            console.print(f" [bold red]⚠ {failed_cnt} track(s) failed to download.[/bold red] Run `music-manager status \"{artist}\" --show-failed` to view failure details.\n")
 
     if args.show_failed:
         with get_db_connection() as conn:
