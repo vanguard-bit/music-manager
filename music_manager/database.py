@@ -1,11 +1,21 @@
 import os
 import sqlite3
+import re
+import csv
+import glob
+from contextlib import contextmanager
 from music_manager.config import DB_PATH, MUSIC_DIR
 
+@contextmanager
 def get_db_connection():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
-    return conn
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA journal_mode = WAL;")
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 def init_db():
     from music_manager.config import setup_directories
@@ -36,9 +46,9 @@ def init_db():
             FOREIGN KEY (artist_id) REFERENCES artists(id) ON DELETE CASCADE
         );
         """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_artist_id ON tracks(artist_id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_status ON tracks(status);")
         conn.commit()
-
-import re
 
 def sanitize_artist_name(name):
     sanitized = re.sub(r'[^\w\s\-]', '_', name)
@@ -52,7 +62,6 @@ def get_or_create_artist(conn, name):
         return row["id"]
     sanitized = sanitize_artist_name(name)
     cursor.execute("INSERT INTO artists (name, sanitized_name) VALUES (?, ?)", (name, sanitized))
-    conn.commit()
     return cursor.lastrowid
 
 def upsert_track(conn, artist_id, spotify_uri, query, title, status, file_path=None):
@@ -62,36 +71,30 @@ def upsert_track(conn, artist_id, spotify_uri, query, title, status, file_path=N
         row = cursor.fetchone()
         if row:
             cursor.execute(
-                "UPDATE tracks SET status = ?, file_path = ? WHERE id = ?",
-                (status, file_path, row["id"])
+                "UPDATE tracks SET status = ?, file_path = ?, spotify_uri = ? WHERE id = ?",
+                (status, file_path, spotify_uri, row["id"])
             )
-            conn.commit()
             return row["id"]
     
     cursor.execute("SELECT id FROM tracks WHERE artist_id = ? AND query = ?", (artist_id, query))
     row = cursor.fetchone()
     if row:
         cursor.execute(
-            "UPDATE tracks SET status = ?, file_path = ? WHERE id = ?",
-            (status, file_path, row["id"])
+            "UPDATE tracks SET status = ?, file_path = ?, spotify_uri = COALESCE(?, spotify_uri) WHERE id = ?",
+            (status, file_path, spotify_uri, row["id"])
         )
-        conn.commit()
         return row["id"]
     else:
         cursor.execute(
             "INSERT INTO tracks (artist_id, spotify_uri, query, title, status, file_path) VALUES (?, ?, ?, ?, ?, ?)",
             (artist_id, spotify_uri, query, title, status, file_path)
         )
-        conn.commit()
         return cursor.lastrowid
 
 def get_pending_tracks(conn, artist_id):
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM tracks WHERE artist_id = ? AND status != 'completed'", (artist_id,))
     return [dict(row) for row in cursor.fetchall()]
-
-import glob
-import csv
 
 def parse_track_query(track):
     if " - " in track:
@@ -143,18 +146,20 @@ def bootstrap_artist(artist_name):
     if not os.path.exists(artist_dir):
         os.makedirs(artist_dir, exist_ok=True)
 
-    # Extract tracks from any available CSV or tracks.txt
+    # Read tracks from CSV or txt
     tracks = []
     csv_files = glob.glob(os.path.join(artist_dir, "*.csv"))
     if csv_files:
         tracks = extract_tracks_from_csv(csv_files[0])
-    else:
+    
+    # Fallback to tracks.txt if csv is missing or empty
+    if not tracks:
         tracks_file = os.path.join(artist_dir, "tracks.txt")
         if os.path.exists(tracks_file):
             with open(tracks_file, "r", encoding="utf-8") as f:
                 tracks = [line.strip() for line in f if line.strip()]
 
-    # Deduplicate tracks preserving order
+    # Deduplicate
     seen = set()
     deduped = []
     for t in tracks:
@@ -163,32 +168,35 @@ def bootstrap_artist(artist_name):
             deduped.append(t)
     tracks = deduped
 
+    # Cache files on disk once to avoid O(N^2) listdirs
+    files_in_dir = os.listdir(artist_dir) if os.path.exists(artist_dir) else []
+    files_lower_map = {f.lower(): f for f in files_in_dir}
+
     with get_db_connection() as conn:
-        artist_id = get_or_create_artist(conn, artist_name)
-        
-        # Match files on disk
-        for track in tracks:
-            artist, title = parse_track_query(track)
-            output_stem = sanitize_filename(title or track)
-            expected_path = os.path.join(artist_dir, f"{output_stem}.m4a")
+        # Wrap everything in a single SQLite transaction block
+        with conn:
+            artist_id = get_or_create_artist(conn, artist_name)
             
-            file_path = None
-            status = "pending"
-            
-            if os.path.exists(expected_path) and os.path.getsize(expected_path) > 0:
-                status = "completed"
-                file_path = expected_path
-            else:
-                # We will add an option to query iTunes later, but for bootstrapping
-                # if any file matches the sanitized expected path, it is completed.
-                # Let's also check if there is any file ending with .m4a that matches the title
-                if os.path.exists(artist_dir):
-                    for filename in os.listdir(artist_dir):
-                        if filename.endswith(".m4a") and sanitize_filename(title).lower() in filename.lower():
-                            status = "completed"
-                            file_path = os.path.join(artist_dir, filename)
-                            break
-            
-            upsert_track(conn, artist_id, None, track, title, status, file_path)
-
-
+            for track in tracks:
+                artist, title = parse_track_query(track)
+                output_stem = sanitize_filename(title or track)
+                expected_name = f"{output_stem}.m4a"
+                
+                file_path = None
+                status = "pending"
+                
+                # Fast O(1) checks on cached file names
+                if expected_name.lower() in files_lower_map:
+                    status = "completed"
+                    file_path = os.path.join(artist_dir, files_lower_map[expected_name.lower()])
+                else:
+                    sanitized_title = sanitize_filename(title).lower()
+                    # Ignore generic fallback "track" to avoid false matches
+                    if sanitized_title != "track":
+                        for f_lower, f_original in files_lower_map.items():
+                            if f_lower.endswith(".m4a") and sanitized_title in f_lower:
+                                status = "completed"
+                                file_path = os.path.join(artist_dir, f_original)
+                                break
+                
+                upsert_track(conn, artist_id, None, track, title, status, file_path)
