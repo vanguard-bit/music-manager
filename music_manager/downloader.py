@@ -12,6 +12,7 @@ from music_manager.metadata import (
     parse_track_query,
     cleanup_artist_dir,
     embed_m4a_metadata,
+    resolve_canonical_title,
 )
 
 console = Console()
@@ -101,7 +102,9 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
         try:
             match = search_itunes(artist, title)
             if match:
-                canonical_name = sanitize_filename(match["trackName"])
+                canonical_name = sanitize_filename(
+                    resolve_canonical_title(match["trackName"], title)
+                )
                 canonical_path = os.path.join(artist_dir, f"{canonical_name}.{audio_format}")
                 if os.path.exists(canonical_path) and os.path.getsize(canonical_path) > 0:
                     safe_print(f"[{index}/{total}] [bold yellow]Skipping download (already fully embedded):[/bold yellow] {track_query}")

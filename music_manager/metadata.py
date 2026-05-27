@@ -88,6 +88,25 @@ def titles_match(raw_title1, raw_title2):
     return True
 
 
+def is_censorship_masked(text):
+    """True when a title uses asterisks to censor words (e.g. F****d)."""
+    return bool(text) and "*" in text
+
+
+def resolve_canonical_title(itunes_track_name, tracklist_title):
+    """Prefer uncensored tracklist title when iTunes returns a masked name."""
+    if not itunes_track_name:
+        return tracklist_title or ""
+    if (
+        is_censorship_masked(itunes_track_name)
+        and tracklist_title
+        and not is_censorship_masked(tracklist_title)
+        and titles_match(tracklist_title, itunes_track_name)
+    ):
+        return tracklist_title
+    return itunes_track_name
+
+
 @lru_cache(maxsize=128)
 def _get_artist_collection_ids(artist):
     """Resolve and cache album collection IDs for an artist (safe from title keyword filtering)."""
@@ -235,9 +254,10 @@ def embed_m4a_metadata(m4a_path, artist, title):
             cover_data = None
 
     album = match.get("collectionName", "")
+    canonical_title = resolve_canonical_title(match["trackName"], title)
     synced_lyrics = fetch_synced_lyrics(
         match.get("artistName", artist),
-        match.get("trackName", title),
+        canonical_title,
         album or None,
     )
 
@@ -247,7 +267,7 @@ def embed_m4a_metadata(m4a_path, artist, title):
     else:
         audio.tags.clear()
 
-    audio[M4A_TAG_PRESET["title"]] = [match["trackName"]]
+    audio[M4A_TAG_PRESET["title"]] = [canonical_title]
     audio[M4A_TAG_PRESET["artist"]] = [match["artistName"]]
     if album:
         audio[M4A_TAG_PRESET["album"]] = [album]
@@ -295,7 +315,7 @@ def embed_m4a_metadata(m4a_path, artist, title):
 
     audio.save()
 
-    canonical_name = sanitize_filename(match["trackName"])
+    canonical_name = sanitize_filename(canonical_title)
     artist_dir = os.path.dirname(m4a_path)
     final_path = os.path.join(artist_dir, f"{canonical_name}.m4a")
 

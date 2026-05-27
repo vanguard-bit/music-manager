@@ -6,7 +6,67 @@ from music_manager.metadata import (
     cleanup_track_artifacts,
     cleanup_artist_dir,
     _get_artist_collection_ids,
+    resolve_canonical_title,
+    is_censorship_masked,
 )
+
+
+def test_resolve_canonical_title_prefers_uncensored_tracklist():
+    itunes_name = "F****d My Way Up to the Top"
+    tracklist_title = "Fucked My Way Up To The Top"
+
+    assert is_censorship_masked(itunes_name)
+    assert not is_censorship_masked(tracklist_title)
+    assert resolve_canonical_title(itunes_name, tracklist_title) == tracklist_title
+
+
+def test_resolve_canonical_title_keeps_itunes_when_unmasked():
+    assert resolve_canonical_title("Heroin", "Heroin") == "Heroin"
+    assert resolve_canonical_title("Born To Die", "Born To Die") == "Born To Die"
+
+
+def test_resolve_canonical_title_keeps_itunes_when_tracklist_also_masked():
+    masked = "F**k"
+    assert resolve_canonical_title(masked, "S**t") == masked
+
+
+def test_embed_m4a_metadata_uses_uncensored_tracklist_title(tmp_path):
+    audio_path = tmp_path / "download.m4a"
+    audio_path.write_bytes(b"\x00" * 64)
+
+    itunes_result = {
+        "trackName": "F****d My Way Up to the Top",
+        "artistName": "Lana Del Rey",
+        "collectionName": "Ultraviolence",
+        "primaryGenreName": "Alternative",
+        "releaseDate": "2014-06-13T07:00:00Z",
+        "trackNumber": 7,
+        "trackCount": 11,
+        "discNumber": 1,
+        "discCount": 1,
+        "copyright": "Test",
+        "collectionArtistName": "Lana Del Rey",
+        "trackExplicitness": "explicit",
+        "trackViewUrl": "https://music.apple.com/track/1",
+        "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg",
+    }
+
+    with patch("music_manager.metadata.search_itunes", return_value=itunes_result), \
+         patch("music_manager.metadata.fetch_bytes", return_value=b"jpeg"), \
+         patch("music_manager.metadata.fetch_synced_lyrics", return_value=None), \
+         patch("music_manager.metadata.MP4") as mock_mp4:
+        mock_audio = MagicMock()
+        mock_mp4.return_value = mock_audio
+
+        success, final_path = embed_m4a_metadata(
+            str(audio_path),
+            "Lana Del Rey",
+            "Fucked My Way Up To The Top",
+        )
+
+    assert success is True
+    assert final_path == str(tmp_path / "Fucked My Way Up To The Top.m4a")
+    assert mock_audio.__setitem__.call_args_list[0][0][1] == ["Fucked My Way Up To The Top"]
 
 
 def test_cleanup_track_artifacts_preserves_remixes(tmp_path):
