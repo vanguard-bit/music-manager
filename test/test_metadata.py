@@ -5,6 +5,7 @@ from music_manager.metadata import (
     embed_m4a_metadata,
     cleanup_track_artifacts,
     cleanup_artist_dir,
+    _get_artist_collection_ids,
 )
 
 
@@ -116,3 +117,99 @@ def test_cleanup_artist_dir(tmp_path):
     assert (tmp_path / "data.csv").exists()
     assert not (tmp_path / "song.webp").exists()
     assert not (tmp_path / "other.temp").exists()
+
+
+def test_search_itunes_no_match_returns_none():
+    search_itunes.cache_clear()
+    with patch("music_manager.metadata.fetch_json") as mock_fetch, \
+         patch("music_manager.metadata._get_artist_collection_ids", return_value=()):
+        mock_fetch.return_value = {
+            "results": [{"trackName": "Unrelated Song", "artistName": "Other Artist"}]
+        }
+        result = search_itunes("Lana Del Rey", "Heroin")
+
+    assert result is None
+
+
+def test_search_itunes_censored_keyword_fallback():
+    search_itunes.cache_clear()
+    _get_artist_collection_ids.cache_clear()
+    
+    def mock_fetch_json_by_url(url):
+        import urllib.parse
+        parsed = urllib.parse.urlparse(url)
+        params = urllib.parse.parse_qs(parsed.query)
+        
+        if "search" in url:
+            term = params.get("term", [""])[0]
+            entity = params.get("entity", [""])[0]
+            if "Heroin" in term:
+                return {"results": []}
+            elif entity == "musicArtist":
+                return {"results": [{"wrapperType": "artist", "artistName": "Lana Del Rey", "artistId": 464296584}]}
+        elif "lookup" in url:
+            lookup_id = params.get("id", [""])[0]
+            entity = params.get("entity", [""])[0]
+            if lookup_id == "464296584" and entity == "album":
+                return {"results": [
+                    {"wrapperType": "artist", "artistName": "Lana Del Rey", "artistId": 464296584},
+                    {"wrapperType": "collection", "collectionName": "Lust for Life", "collectionId": 1440899893}
+                ]}
+            elif lookup_id == "1440899893" and entity == "song":
+                return {"results": [
+                    {"wrapperType": "collection", "collectionName": "Lust for Life", "collectionId": 1440899893},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "Heroin",
+                        "trackNumber": 14,
+                        "artistName": "Lana Del Rey",
+                        "collectionName": "Lust for Life",
+                        "primaryGenreName": "Alternative",
+                        "releaseDate": "2017-07-21T07:00:00Z",
+                        "trackCount": 16,
+                        "discNumber": 1,
+                        "discCount": 1,
+                        "copyright": "Interscope",
+                        "collectionArtistName": "Lana Del Rey",
+                        "trackExplicitness": "notExplicit",
+                        "trackViewUrl": "https://music.apple.com/track/heroin",
+                        "artworkUrl100": "https://is-artwork.jpg"
+                    }
+                ]}
+        return {"results": []}
+
+    with patch("music_manager.metadata.fetch_json", side_effect=mock_fetch_json_by_url):
+        result = search_itunes("Lana Del Rey", "Heroin")
+        
+    assert result is not None
+    assert result["trackName"] == "Heroin"
+    assert result["collectionName"] == "Lust for Life"
+    assert result["trackNumber"] == 14
+
+
+def test_get_artist_collection_ids_cached():
+    search_itunes.cache_clear()
+    _get_artist_collection_ids.cache_clear()
+
+    def mock_fetch_json_by_url(url):
+        import urllib.parse
+        parsed = urllib.parse.urlparse(url)
+        params = urllib.parse.parse_qs(parsed.query)
+
+        if "search" in url and params.get("entity", [""])[0] == "musicArtist":
+            return {"results": [{"artistId": 464296584}]}
+        if "lookup" in url and params.get("entity", [""])[0] == "album":
+            return {"results": [
+                {"wrapperType": "collection", "collectionId": 1440899893},
+                {"wrapperType": "collection", "collectionId": 1440899900},
+            ]}
+        return {"results": []}
+
+    with patch("music_manager.metadata.fetch_json", side_effect=mock_fetch_json_by_url):
+        ids1 = _get_artist_collection_ids("Lana Del Rey")
+        ids2 = _get_artist_collection_ids("Lana Del Rey")
+
+    assert ids1 == (1440899893, 1440899900)
+    assert ids2 == ids1
+    assert _get_artist_collection_ids.cache_info().hits == 1

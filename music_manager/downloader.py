@@ -179,7 +179,7 @@ def embed_track_task(track_id, audio_path, artist, title):
                     )
             return True, final_path
         else:
-            raise Exception("Failed to embed metadata (no iTunes match found or mutagen error)")
+            raise Exception(f"No iTunes metadata match found for '{artist} - {title}'")
     except Exception as e:
         from music_manager.database import get_db_connection
         with get_db_connection() as conn:

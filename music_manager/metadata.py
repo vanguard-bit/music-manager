@@ -88,15 +88,64 @@ def titles_match(raw_title1, raw_title2):
     return True
 
 
+@lru_cache(maxsize=128)
+def _get_artist_collection_ids(artist):
+    """Resolve and cache album collection IDs for an artist (safe from title keyword filtering)."""
+    artist_url = "https://itunes.apple.com/search?" + urllib.parse.urlencode({
+        "term": artist,
+        "media": "music",
+        "entity": "musicArtist",
+        "limit": 1,
+    })
+    try:
+        artist_results = fetch_json(artist_url).get("results", [])
+        if not artist_results:
+            return ()
+        artist_id = artist_results[0].get("artistId")
+        if not artist_id:
+            return ()
+
+        lookup_url = f"https://itunes.apple.com/lookup?id={artist_id}&entity=album&limit=100"
+        album_results = fetch_json(lookup_url).get("results", [])
+
+        return tuple(
+            r["collectionId"] for r in album_results
+            if r.get("wrapperType") == "collection" and "collectionId" in r
+        )
+    except Exception:
+        return ()
+
+
+def _resolve_censored_track_fallback(artist, title):
+    """
+    Fallback for tracks where direct iTunes song search is filtered or inconclusive.
+    Walks the artist's album tracklists and fuzzy-matches the title.
+    """
+    for col_id in _get_artist_collection_ids(artist):
+        try:
+            col_url = f"https://itunes.apple.com/lookup?id={col_id}&entity=song"
+            track_results = fetch_json(col_url).get("results", [])
+            for r in track_results:
+                if r.get("wrapperType") == "track" and r.get("kind") == "song":
+                    track_name = r.get("trackName", "")
+                    if titles_match(title, track_name):
+                        return r
+        except Exception:
+            continue
+    return None
+
+
 @lru_cache(maxsize=256)
 def search_itunes(artist, title):
     term = f"{artist} {title}".strip()
     url = "https://itunes.apple.com/search?" + urllib.parse.urlencode(
         {"term": term, "media": "music", "entity": "song", "limit": 25}
     )
-    results = fetch_json(url).get("results", [])
-    if not results:
-        return None
+    
+    try:
+        results = fetch_json(url).get("results", [])
+    except Exception:
+        results = []
 
     # 1. First Pass: Try exact normalized match (supporting wildcard censorship)
     for result in results:
@@ -121,7 +170,12 @@ def search_itunes(artist, title):
         if title_norm in track_name_norm or track_name_norm in title_norm:
             return result
 
-    return results[0]
+    # 4. Fallback Pass: Deep Artist Lookup for Censored Keywords
+    fallback_match = _resolve_censored_track_fallback(artist, title)
+    if fallback_match:
+        return fallback_match
+
+    return None
 
 
 def fetch_synced_lyrics(artist, title, album=None):
