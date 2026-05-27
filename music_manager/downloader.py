@@ -5,7 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from rich.console import Console
 
-from music_manager.config import COOKIES_PATH, MUSIC_DIR
+from music_manager.config import PROJECT_ROOT, COOKIES_PATH, MUSIC_DIR
 from music_manager.metadata import (
     search_itunes,
     sanitize_filename,
@@ -70,9 +70,13 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
         safe_print(f"[{index}/{total}] [bold yellow]Skipping download (file already exists):[/bold yellow] {track_query}")
         return True, expected_path, False
 
+    ytdlp_bin = os.path.join(PROJECT_ROOT, "env", "bin", "yt-dlp")
+    if not os.path.exists(ytdlp_bin):
+        ytdlp_bin = shutil.which("yt-dlp") or "yt-dlp"
+
     # 4. Trigger yt-dlp to download the track
     cmd = [
-        "./env/bin/yt-dlp",
+        ytdlp_bin,
         "--js-runtimes",
         "node",
         "--remote-components",
@@ -191,77 +195,74 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
     )
 
     # 4. Runs concurrent downloads and separate executor for metadata embedding
-    download_executor = ThreadPoolExecutor(max_workers=threads)
-    embed_executor = ThreadPoolExecutor(max_workers=1)
+    with ThreadPoolExecutor(max_workers=threads) as download_executor, \
+         ThreadPoolExecutor(max_workers=1) as embed_executor:
 
-    download_futures = {}
-    embed_futures = []
+        download_futures = {}
+        embed_futures = []
 
-    total = len(pending_tracks)
-    for i, track in enumerate(pending_tracks, 1):
-        future = download_executor.submit(
-            download_single_track,
-            track["query"],
-            artist_dir,
-            cookies_from_browser=cookies_from_browser,
-            audio_format=audio_format,
-            index=i,
-            total=total
-        )
-        download_futures[future] = track
+        total = len(pending_tracks)
+        for i, track in enumerate(pending_tracks, 1):
+            future = download_executor.submit(
+                download_single_track,
+                track["query"],
+                artist_dir,
+                cookies_from_browser=cookies_from_browser,
+                audio_format=audio_format,
+                index=i,
+                total=total
+            )
+            download_futures[future] = track
 
-    for future in as_completed(download_futures):
-        track = download_futures[future]
-        track_id = track["id"]
-        track_query = track["query"]
-        title = track["title"]
+        for future in as_completed(download_futures):
+            track = download_futures[future]
+            track_id = track["id"]
+            track_query = track["query"]
+            title = track["title"]
 
-        try:
-            success, audio_path, skipped = future.result()
-            if success:
-                if skipped:
-                    # Update database to completed and skip embedding
+            try:
+                success, audio_path, skipped = future.result()
+                if success:
+                    if skipped:
+                        # Update database to completed and skip embedding
+                        with get_db_connection() as conn:
+                            with conn:
+                                conn.execute(
+                                    "UPDATE tracks SET status = 'completed', file_path = ?, failure_reason = NULL, last_attempt = CURRENT_TIMESTAMP WHERE id = ?",
+                                    (audio_path, track_id)
+                                )
+                    else:
+                        # Submit to embedding executor
+                        embed_future = embed_executor.submit(
+                            embed_track_task,
+                            track_id,
+                            audio_path,
+                            artist_name,
+                            title
+                        )
+                        embed_futures.append(embed_future)
+                else:
+                    # Update track status to failed and log the failure_reason
                     with get_db_connection() as conn:
                         with conn:
                             conn.execute(
-                                "UPDATE tracks SET status = 'completed', file_path = ?, failure_reason = NULL, last_attempt = CURRENT_TIMESTAMP WHERE id = ?",
-                                (audio_path, track_id)
+                                "UPDATE tracks SET status = 'failed', failure_reason = ?, last_attempt = CURRENT_TIMESTAMP WHERE id = ?",
+                                ("Download failed or returned empty path", track_id)
                             )
-                else:
-                    # Submit to embedding executor
-                    embed_future = embed_executor.submit(
-                        embed_track_task,
-                        track_id,
-                        audio_path,
-                        artist_name,
-                        title
-                    )
-                    embed_futures.append(embed_future)
-            else:
-                # Update track status to failed and log the failure_reason
+            except Exception as e:
                 with get_db_connection() as conn:
                     with conn:
                         conn.execute(
                             "UPDATE tracks SET status = 'failed', failure_reason = ?, last_attempt = CURRENT_TIMESTAMP WHERE id = ?",
-                            ("Download failed or returned empty path", track_id)
+                            (str(e), track_id)
                         )
-        except Exception as e:
-            with get_db_connection() as conn:
-                with conn:
-                    conn.execute(
-                        "UPDATE tracks SET status = 'failed', failure_reason = ?, last_attempt = CURRENT_TIMESTAMP WHERE id = ?",
-                        (str(e), track_id)
-                    )
 
-    # Wait for all metadata embedding tasks to finish
-    for embed_future in as_completed(embed_futures):
-        try:
-            embed_future.result()
-        except Exception:
-            pass
-
-    download_executor.shutdown(wait=True)
-    embed_executor.shutdown(wait=True)
+        # Wait for all metadata embedding tasks to finish
+        for embed_future in as_completed(embed_futures):
+            try:
+                embed_future.result()
+            except Exception:
+                pass
 
     # 5. Clean up the artist folder at the end of the sync process
     cleanup_artist_dir(artist_dir, audio_ext=audio_format)

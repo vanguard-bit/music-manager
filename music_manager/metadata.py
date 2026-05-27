@@ -229,7 +229,7 @@ def cleanup_track_artifacts(audio_path):
 
 
 def cleanup_artist_dir(artist_dir, audio_ext="m4a"):
-    allowed = {f".{audio_ext.lower()}", ".lrc", ".csv", ".txt", ".spotdl"}
+    allowed = {f".{audio_ext.lower()}", ".lrc", ".csv", ".txt", ".spotdl", ".jpg", ".jpeg", ".png"}
     for filename in os.listdir(artist_dir):
         path = os.path.join(artist_dir, filename)
         if not os.path.isfile(path):
