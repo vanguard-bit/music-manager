@@ -12,6 +12,7 @@ Subcommands
   bootstrap <name>   Seed the database without downloading.
   remove    <name>   Remove specific tracks from the database (files on disk are untouched).
   delete    <name>   Remove specific tracks from the DB and delete files.
+  repair-paths <name> Rename completed tracks to canonical titles and fix DB paths.
 """
 import argparse
 import sys
@@ -355,6 +356,46 @@ def cmd_status(args):
         console.print(fail_table)
 
 
+def cmd_repair_paths(args):
+    """Rename completed tracks to canonical titles and refresh DB file paths."""
+    from music_manager.database import repair_collection_paths
+
+    artist = args.artist
+    is_playlist = getattr(args, "playlist", False)
+    coll_type = "playlist" if is_playlist else "artist"
+    mode = "dry run" if args.dry_run else "repair"
+
+    console.print(
+        f"\n[bold cyan]Repairing paths[/bold cyan] ({mode}) for {coll_type}: [bold]{artist}[/bold]\n"
+    )
+
+    try:
+        result = repair_collection_paths(artist, is_playlist=is_playlist, dry_run=args.dry_run)
+    except LookupError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        console.print("Run [bold]bootstrap[/bold] or [bold]sync[/bold] first.")
+        return
+    except FileNotFoundError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        return
+
+    if result["failed"]:
+        fail_table = Table(title="Repair Failures", box=box.SIMPLE_HEAD, header_style="bold red")
+        fail_table.add_column("Query", ratio=2)
+        fail_table.add_column("Reason", ratio=2)
+        for item in result["failed"]:
+            fail_table.add_row(item["query"], item["reason"])
+        console.print(fail_table)
+        console.print()
+
+    suffix = " (no changes written)" if args.dry_run else ""
+    console.print(
+        f"[bold green]✓ Repair complete for '{artist}'.[/bold green]{suffix}  "
+        f"[dim]{result['renamed']} renamed, {result['db_updated']} DB paths updated, "
+        f"{result['unchanged']} unchanged, {result['skipped']} skipped.[/dim]"
+    )
+
+
 def cmd_list(args):
     """List all artists and playlists in the database."""
     from music_manager.database import get_all_artist_stats
@@ -545,6 +586,18 @@ def build_parser():
     grp_del.add_argument("--all", action="store_true",
                      help="Delete ALL tracks for this artist/playlist, removing files and database entries.")
     p_delete.set_defaults(func=cmd_delete)
+
+    # repair-paths
+    p_repair = subparsers.add_parser(
+        "repair-paths",
+        help="Rename completed tracks to canonical titles and fix DB file paths.",
+    )
+    p_repair.add_argument("artist", help="Artist or playlist name.").completer = artist_completer
+    p_repair.add_argument("-p", "--playlist", action="store_true",
+                          help="Target a playlist instead of an artist.")
+    p_repair.add_argument("--dry-run", action="store_true",
+                          help="Preview renames and DB updates without writing changes.")
+    p_repair.set_defaults(func=cmd_repair_paths)
 
     return parser
 

@@ -81,6 +81,118 @@ def test_bootstrap_reports_tracklist_duplicates(tmp_path):
             assert cursor.fetchone()["n"] == 2
 
 
+def test_repair_collection_paths_renames_and_updates_db(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import (
+            get_db_connection,
+            get_or_create_artist,
+            init_db,
+            repair_collection_paths,
+            upsert_track,
+        )
+
+        init_db()
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+
+        masked_file = artist_dir / "F____d My Way Up to the Top.m4a"
+        masked_file.write_text("audio")
+        (artist_dir / "F____d My Way Up to the Top.lrc").write_text("lyrics")
+
+        with get_db_connection() as conn:
+            with conn:
+                artist_id = get_or_create_artist(conn, "Lana Del Rey")
+                upsert_track(
+                    conn,
+                    artist_id,
+                    None,
+                    "Lana Del Rey - Fucked My Way Up To The Top",
+                    "Fucked My Way Up To The Top",
+                    "completed",
+                    str(masked_file),
+                )
+
+        itunes_result = {
+            "trackName": "F****d My Way Up to the Top",
+            "artistName": "Lana Del Rey",
+        }
+
+        with patch("music_manager.metadata.search_itunes", return_value=itunes_result):
+            result = repair_collection_paths("Lana Del Rey")
+
+        expected = artist_dir / "Fucked My Way Up To The Top.m4a"
+        expected_lrc = artist_dir / "Fucked My Way Up To The Top.lrc"
+
+        assert result["renamed"] == 1
+        assert result["db_updated"] == 1
+        assert expected.exists()
+        assert expected_lrc.exists()
+        assert not masked_file.exists()
+
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT file_path FROM tracks")
+            assert cursor.fetchone()["file_path"] == str(expected)
+
+
+def test_repair_collection_paths_dry_run_leaves_files_and_db(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+
+        from music_manager.database import (
+            get_db_connection,
+            get_or_create_artist,
+            init_db,
+            repair_collection_paths,
+            upsert_track,
+        )
+
+        init_db()
+        artist_dir = test_music_dir / "artist" / "Lana Del Rey"
+        artist_dir.mkdir(parents=True)
+        masked_file = artist_dir / "F____d My Way Up to the Top.m4a"
+        masked_file.write_text("audio")
+
+        with get_db_connection() as conn:
+            with conn:
+                artist_id = get_or_create_artist(conn, "Lana Del Rey")
+                upsert_track(
+                    conn,
+                    artist_id,
+                    None,
+                    "Lana Del Rey - Fucked My Way Up To The Top",
+                    "Fucked My Way Up To The Top",
+                    "completed",
+                    str(masked_file),
+                )
+
+        itunes_result = {"trackName": "F****d My Way Up to the Top", "artistName": "Lana Del Rey"}
+
+        with patch("music_manager.metadata.search_itunes", return_value=itunes_result):
+            result = repair_collection_paths("Lana Del Rey", dry_run=True)
+
+        assert result["renamed"] == 1
+        assert result["db_updated"] == 1
+        assert masked_file.exists()
+
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT file_path FROM tracks")
+            assert cursor.fetchone()["file_path"] == str(masked_file)
+
+
 def test_init_db(tmp_path):
     test_music_dir = tmp_path / "music"
     test_db_path = test_music_dir / "music_manager.db"

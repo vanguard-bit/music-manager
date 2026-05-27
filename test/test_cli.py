@@ -37,7 +37,7 @@ class TestBuildParser:
     def test_all_subcommands_recognized(self):
         from music_manager.cli import build_parser
         p = build_parser()
-        for cmd in ("sync", "bootstrap", "status", "list"):
+        for cmd in ("sync", "bootstrap", "status", "list", "repair-paths"):
             args = p.parse_args([cmd] + (["ArtistName"] if cmd != "list" else []))
             assert args.command == cmd
 

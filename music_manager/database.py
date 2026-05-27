@@ -393,3 +393,142 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
 def bootstrap_artist(artist_name, sync_delete=False):
     """Legacy wrapper for backwards-compatibility."""
     return bootstrap_collection(artist_name, is_playlist=False, sync_delete=sync_delete)
+
+
+def _path_within_dir(path, directory):
+    try:
+        return os.path.commonpath(
+            [os.path.abspath(path), os.path.abspath(directory)]
+        ) == os.path.abspath(directory)
+    except ValueError:
+        return False
+
+
+def _resolve_source_audio_path(collection_dir, file_path, query, title):
+    """Find the audio file for a track inside a collection directory."""
+    from music_manager.metadata import titles_match
+
+    if file_path and os.path.exists(file_path) and _path_within_dir(file_path, collection_dir):
+        return file_path
+
+    for filename in os.listdir(collection_dir):
+        if not filename.lower().endswith(".m4a"):
+            continue
+        stem = os.path.splitext(filename)[0]
+        if titles_match(title, stem) or titles_match(query, stem):
+            return os.path.join(collection_dir, filename)
+    return None
+
+
+def _rename_track_files(source_path, dest_path):
+    """Rename an audio file and its sidecar .lrc within the same directory."""
+    if os.path.exists(dest_path):
+        os.remove(dest_path)
+    os.rename(source_path, dest_path)
+
+    source_lrc = os.path.splitext(source_path)[0] + ".lrc"
+    dest_lrc = os.path.splitext(dest_path)[0] + ".lrc"
+    if os.path.exists(source_lrc):
+        if os.path.exists(dest_lrc):
+            os.remove(dest_lrc)
+        os.rename(source_lrc, dest_lrc)
+
+
+def repair_collection_paths(name, is_playlist=False, dry_run=False):
+    """Rename completed tracks to canonical titles and refresh DB file_path values.
+
+    Only files inside the target collection directory are renamed. Other hardlinks
+    (e.g. playlist copies of an artist file) keep their paths until repaired separately.
+    """
+    from music_manager.metadata import search_itunes, resolve_canonical_title
+
+    init_db()
+    collection_dir = get_collection_dir(name, is_playlist=is_playlist)
+    if not os.path.isdir(collection_dir):
+        raise FileNotFoundError(f"Collection directory not found: {collection_dir}")
+
+    results = {
+        "renamed": 0,
+        "db_updated": 0,
+        "unchanged": 0,
+        "skipped": 0,
+        "failed": [],
+    }
+
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id FROM artists WHERE name = ? AND is_playlist = ?",
+            (name, 1 if is_playlist else 0),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise LookupError(f"Collection '{name}' not found in the database.")
+        artist_id = row["id"]
+
+        cursor.execute(
+            "SELECT id, query, title, file_path, status FROM tracks WHERE artist_id = ?",
+            (artist_id,),
+        )
+        tracks = cursor.fetchall()
+
+        with conn:
+            for track in tracks:
+                if track["status"] != "completed":
+                    results["skipped"] += 1
+                    continue
+
+                query = track["query"]
+                title = track["title"]
+                artist, parsed_title = parse_track_query(query)
+                lookup_title = parsed_title or title
+
+                try:
+                    match = search_itunes(artist, lookup_title)
+                except Exception:
+                    match = None
+
+                if match:
+                    canonical_title = resolve_canonical_title(match["trackName"], lookup_title)
+                else:
+                    canonical_title = lookup_title
+
+                expected_path = os.path.join(
+                    collection_dir,
+                    f"{sanitize_filename(canonical_title)}.m4a",
+                )
+                current_path = track["file_path"]
+
+                if (
+                    current_path
+                    and os.path.abspath(current_path) == os.path.abspath(expected_path)
+                    and os.path.exists(expected_path)
+                ):
+                    results["unchanged"] += 1
+                    continue
+
+                source_path = _resolve_source_audio_path(
+                    collection_dir, current_path, query, lookup_title
+                )
+                if not source_path:
+                    results["failed"].append(
+                        {"query": query, "reason": "no audio file found in collection folder"}
+                    )
+                    continue
+
+                if os.path.abspath(source_path) != os.path.abspath(expected_path):
+                    if not dry_run:
+                        _rename_track_files(source_path, expected_path)
+                    results["renamed"] += 1
+                elif os.path.abspath(source_path) == os.path.abspath(expected_path):
+                    results["unchanged"] += 1
+
+                if current_path != expected_path:
+                    if not dry_run:
+                        conn.execute(
+                            "UPDATE tracks SET file_path = ? WHERE id = ?",
+                            (expected_path, track["id"]),
+                        )
+                    results["db_updated"] += 1
+
+    return results
