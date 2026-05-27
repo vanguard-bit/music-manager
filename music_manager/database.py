@@ -96,6 +96,28 @@ def get_pending_tracks(conn, artist_id):
     cursor.execute("SELECT * FROM tracks WHERE artist_id = ? AND status != 'completed'", (artist_id,))
     return [dict(row) for row in cursor.fetchall()]
 
+def get_all_artist_stats() -> list:
+    """Return per-artist track counts (total/completed/pending/failed), ordered by name.
+
+    This is the canonical query shared by the CLI and TUI to avoid duplication.
+    """
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT a.name,
+                   COUNT(t.id)                                                  AS total,
+                   SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END)     AS completed,
+                   SUM(CASE WHEN t.status = 'pending'   THEN 1 ELSE 0 END)     AS pending,
+                   SUM(CASE WHEN t.status = 'failed'    THEN 1 ELSE 0 END)     AS failed
+            FROM artists a
+            LEFT JOIN tracks t ON t.artist_id = a.id
+            GROUP BY a.id
+            ORDER BY a.name COLLATE NOCASE
+            """
+        )
+        return [dict(r) for r in cursor.fetchall()]
+
 def parse_track_query(track):
     if " - " in track:
         artist, title = track.split(" - ", 1)

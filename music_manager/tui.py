@@ -3,38 +3,27 @@ music_manager/tui.py
 ====================
 Interactive Rich TUI dashboard for Music Manager.
 
-Presents a live-updating terminal UI that lets the user:
+Presents a terminal UI that lets the user:
   • Browse all artists in the database with their stats.
   • Select an artist to view/manage their tracks.
   • Trigger a sync (download) for any artist.
-  • See a real-time progress panel during downloads.
+
+Note: The sync screen is synchronous — Rich output from yt-dlp streams live
+to the terminal while the download runs. A non-blocking Live progress bar
+is deferred to a future iteration.
 
 Usage:
     python main.py tui               # via main.py
     from music_manager.tui import run_tui; run_tui()   # programmatic
 """
 import os
-import sys
-import time
-import threading
-import queue
 from datetime import datetime
 
 from rich import box
 from rich.align import Align
 from rich.console import Console, Group
-from rich.layout import Layout
-from rich.live import Live
 from rich.panel import Panel
-from rich.progress import (
-    BarColumn,
-    MofNCompleteColumn,
-    Progress,
-    SpinnerColumn,
-    TextColumn,
-    TimeElapsedColumn,
-)
-from rich.prompt import Prompt, Confirm
+from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
@@ -45,7 +34,6 @@ console = Console()
 # ─────────────────────────────────────────────────────────────
 
 APP_TITLE = "[bold cyan]♪ Music Manager[/bold cyan]"
-DIVIDER = "─" * 60
 
 
 def _header() -> Panel:
@@ -55,14 +43,6 @@ def _header() -> Panel:
         justify="center",
     )
     return Panel(header_text, box=box.HEAVY, style="on grey7", padding=(0, 2))
-
-
-def _footer(hint: str = "") -> Panel:
-    text = Text.from_markup(
-        hint or "[dim]↑/↓ navigate   [bold]Enter[/bold] select   [bold]q[/bold] quit[/dim]",
-        justify="center",
-    )
-    return Panel(text, box=box.SIMPLE, style="on grey7", padding=(0, 1))
 
 
 def _artist_table(artists: list[dict]) -> Table:
@@ -134,23 +114,8 @@ def _track_table(tracks: list[dict]) -> Table:
 # ─────────────────────────────────────────────────────────────
 
 def _fetch_artists() -> list[dict]:
-    from music_manager.database import get_db_connection
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT a.name,
-                   COUNT(t.id) AS total,
-                   SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) AS completed,
-                   SUM(CASE WHEN t.status = 'pending'   THEN 1 ELSE 0 END) AS pending,
-                   SUM(CASE WHEN t.status = 'failed'    THEN 1 ELSE 0 END) AS failed
-            FROM artists a
-            LEFT JOIN tracks t ON t.artist_id = a.id
-            GROUP BY a.id
-            ORDER BY a.name COLLATE NOCASE
-            """
-        )
-        return [dict(r) for r in cursor.fetchall()]
+    from music_manager.database import get_all_artist_stats
+    return get_all_artist_stats()
 
 
 def _fetch_tracks(artist_name: str) -> list[dict]:
@@ -183,7 +148,7 @@ def _screen_artist_list() -> str | None:
         console.print(Panel(
             "[yellow]No artists found in the database.[/yellow]\n\n"
             "Use [bold]sync <artist>[/bold] from the CLI to get started, or\n"
-            "press [bold]Enter[/bold] to bootstrap a new artist.",
+            "enter an artist name below to bootstrap from disk.",
             title="♪ Music Manager — Artists",
             border_style="yellow",
             padding=(1, 4),
@@ -195,7 +160,12 @@ def _screen_artist_list() -> str | None:
         )
         if answer.strip().lower() in ("q", ""):
             return None
-        return answer.strip()
+        # ── Critical fix: actually run the bootstrap before returning ──
+        artist = answer.strip()
+        from music_manager.database import bootstrap_artist
+        console.print(f"\n[dim]Bootstrapping '{artist}'…[/dim]")
+        bootstrap_artist(artist)
+        return artist
 
     console.print()
     console.print(_header())
@@ -313,24 +283,20 @@ def _screen_sync(artist_name: str) -> None:
     ))
     console.print()
 
-    # Run in a background thread so we don't block the console
+    # Note: run_yt_download streams Rich output directly to the console as it
+    # progresses. A non-blocking Live progress bar is deferred to a future
+    # iteration; for now the terminal updates live via downloader's safe_print.
     from music_manager.downloader import run_yt_download
 
     result_holder = {}
-
-    def _worker():
-        try:
-            result_holder["ok"] = run_yt_download(
-                artist_name,
-                audio_format="m4a",
-                threads=threads,
-            )
-        except Exception as exc:
-            result_holder["error"] = str(exc)
-
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    t.join()
+    try:
+        result_holder["ok"] = run_yt_download(
+            artist_name,
+            audio_format="m4a",
+            threads=threads,
+        )
+    except Exception as exc:
+        result_holder["error"] = str(exc)
 
     if result_holder.get("ok"):
         console.print(f"\n[bold green]✓ Sync complete for '{artist_name}'.[/bold green]\n")
@@ -349,6 +315,8 @@ def _screen_sync(artist_name: str) -> None:
 def run_tui() -> None:
     """
     Main TUI entry point — interactive artist/track browser with sync support.
+
+    Calls init_db() so it can be used standalone (without going through main.py).
     """
     from music_manager.database import init_db
     init_db()
@@ -368,22 +336,25 @@ def run_tui() -> None:
 
     current_artist: str | None = None
 
-    while True:
-        if current_artist is None:
-            # Artist list screen
-            selected = _screen_artist_list()
-            if selected is None:
-                break
-            current_artist = selected
-        else:
-            # Artist detail screen
-            action = _screen_artist_detail(current_artist)
-            if action == "sync":
-                _screen_sync(current_artist)
-                current_artist = None          # refresh artist list after sync
-            elif action == "back":
-                current_artist = None
-            elif action == "quit":
-                break
+    try:
+        while True:
+            if current_artist is None:
+                # Artist list screen
+                selected = _screen_artist_list()
+                if selected is None:
+                    break
+                current_artist = selected
+            else:
+                # Artist detail screen
+                action = _screen_artist_detail(current_artist)
+                if action == "sync":
+                    _screen_sync(current_artist)
+                    current_artist = None  # refresh artist list after sync
+                elif action == "back":
+                    current_artist = None
+                elif action == "quit":
+                    break
+    except KeyboardInterrupt:
+        pass  # fall through to goodbye message
 
     console.print("\n[dim]Goodbye! ♪[/dim]\n")

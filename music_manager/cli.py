@@ -55,8 +55,12 @@ def cmd_bootstrap(args):
 
     artist = args.artist
     console.print(f"\n[bold cyan]Bootstrapping[/bold cyan] artist: [bold]{artist}[/bold]…")
-    bootstrap_artist(artist)
-    console.print(f"[bold green]✓ Bootstrap complete for '{artist}'.[/bold green]")
+    try:
+        bootstrap_artist(artist)
+        console.print(f"[bold green]✓ Bootstrap complete for '{artist}'.[/bold green]")
+    except Exception as exc:
+        console.print(f"[bold red]✗ Bootstrap failed:[/bold red] {exc}")
+        sys.exit(1)
 
 
 def cmd_status(args):
@@ -122,7 +126,6 @@ def cmd_status(args):
     console.print()
 
     if args.show_failed:
-        cursor2 = None
         with get_db_connection() as conn:
             c = conn.cursor()
             c.execute(
@@ -150,24 +153,9 @@ def cmd_status(args):
 
 def cmd_list(args):
     """List all artists in the database."""
-    from music_manager.database import get_db_connection
+    from music_manager.database import get_all_artist_stats
 
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT a.name,
-                   COUNT(t.id) AS total,
-                   SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) AS completed,
-                   SUM(CASE WHEN t.status = 'pending'   THEN 1 ELSE 0 END) AS pending,
-                   SUM(CASE WHEN t.status = 'failed'    THEN 1 ELSE 0 END) AS failed
-            FROM artists a
-            LEFT JOIN tracks t ON t.artist_id = a.id
-            GROUP BY a.id
-            ORDER BY a.name COLLATE NOCASE
-            """
-        )
-        artists = cursor.fetchall()
+    artists = get_all_artist_stats()
 
     if not artists:
         console.print("[yellow]No artists found in the database.[/yellow]")
