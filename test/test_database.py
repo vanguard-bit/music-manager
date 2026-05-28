@@ -59,6 +59,23 @@ def test_make_track_entry_whitespace_album_becomes_none():
     assert entry["album"] is None
 
 
+def test_extract_tracks_from_csv_spotdl_skiley(tmp_path):
+    from music_manager.database import extract_tracks_from_csv
+
+    csv_path = tmp_path / "spotdl_export.csv"
+    csv_path.write_text(
+        '"addedAt","addedBy","albumArtistsNames","albumName","artistName","trackName"\n'
+        '"2025-11-24T","user","Lana Del Rey","Lust For Life","Lana Del Rey","Love"\n',
+        encoding="utf-8",
+    )
+
+    entries = extract_tracks_from_csv(str(csv_path))
+    assert len(entries) == 1
+    assert entries[0]["artist"] == "Lana Del Rey"
+    assert entries[0]["title"] == "Love"
+    assert entries[0]["album"] == "Lust For Life"
+
+
 def test_upsert_preserves_album_when_bootstrap_passes_none(tmp_path):
     """Re-bootstrap from tracks.txt must not wipe album set via CSV."""
     test_music_dir = tmp_path / "music"

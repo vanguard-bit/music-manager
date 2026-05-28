@@ -76,7 +76,12 @@ def get_collection_dir(name, is_playlist=False):
 def get_or_create_collection(conn, name, is_playlist=False):
     """Checks if collection exists in artists table; if not, inserts it with correct is_playlist flag."""
     cursor = conn.cursor()
-    cursor.execute("SELECT id FROM artists WHERE name = ?", (name,))
+    # Match on BOTH name AND is_playlist so a playlist named identically to an
+    # artist (or a stale row with the wrong flag) is never silently reused.
+    cursor.execute(
+        "SELECT id FROM artists WHERE name = ? AND is_playlist = ?",
+        (name, 1 if is_playlist else 0),
+    )
     row = cursor.fetchone()
     if row:
         return row["id"]
@@ -180,12 +185,13 @@ def extract_tracks_from_csv(csv_path):
             artist_key = None
             album_key = None
             for h in headers:
-                h_lower = h.lower()
-                if "track name" in h_lower or h_lower == "title" or h_lower == "track":
+                h_lower = h.lower().replace(" ", "").replace("_", "").replace("-", "")
+                if "trackname" in h_lower or h_lower == "title" or h_lower == "track":
                     track_key = h
-                elif "artist name" in h_lower or h_lower == "artist" or "artist(s)" in h_lower:
-                    artist_key = h
-                elif "album name" in h_lower or h_lower == "album":
+                elif "artistname" in h_lower or h_lower == "artist" or "artists" in h_lower:
+                    if h_lower == "artistname" or artist_key is None:
+                        artist_key = h
+                elif "albumname" in h_lower or h_lower == "album":
                     album_key = h
             if track_key and artist_key:
                 for row in reader:
@@ -378,6 +384,9 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
 
             # ── Upsert current tracklist ────────────────────────────────────
             matched_files = set()
+            upsert_payloads = []
+
+            # Pass 1: Exact-name physical matching
             for entry in tracks:
                 if isinstance(entry, str):
                     artist, title = parse_track_query(entry)
@@ -395,7 +404,6 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
                 file_path = None
                 status = "pending"
 
-                # Fast O(1) checks on cached file names
                 expected_key = expected_name.lower()
                 expected_full_path = os.path.join(artist_dir, files_lower_map[expected_key]) if expected_key in files_lower_map else None
 
@@ -403,19 +411,39 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
                     status = "completed"
                     file_path = expected_full_path
                     matched_files.add(expected_full_path)
-                else:
-                    sanitized_title = sanitize_filename(title).lower()
-                    # Ignore generic fallback "track" to avoid false matches
-                    if sanitized_title != "track":
-                        for f_lower, f_original in files_lower_map.items():
-                            candidate_path = os.path.join(artist_dir, f_original)
-                            if candidate_path in matched_files:
-                                continue
-                            if f_lower.endswith(".m4a") and sanitized_title in f_lower:
-                                status = "completed"
-                                file_path = candidate_path
-                                matched_files.add(candidate_path)
-                                break
+
+                upsert_payloads.append({
+                    "entry": entry,
+                    "query": query,
+                    "title": title,
+                    "album": album,
+                    "status": status,
+                    "file_path": file_path,
+                })
+
+            # Pass 2: Fuzzy matching and existing completed row fallback
+            for payload in upsert_payloads:
+                if payload["status"] == "completed":
+                    continue
+
+                title = payload["title"]
+                query = payload["query"]
+                album = payload["album"]
+                status = payload["status"]
+                file_path = payload["file_path"]
+
+                sanitized_title = sanitize_filename(title).lower()
+                # Ignore generic fallback "track" to avoid false matches
+                if sanitized_title != "track":
+                    for f_lower, f_original in files_lower_map.items():
+                        candidate_path = os.path.join(artist_dir, f_original)
+                        if candidate_path in matched_files:
+                            continue
+                        if f_lower.endswith(".m4a") and sanitized_title in f_lower:
+                            status = "completed"
+                            file_path = candidate_path
+                            matched_files.add(candidate_path)
+                            break
 
                 # ── Key safety: never downgrade a completed track ───────────
                 # If disk detection failed (status still "pending") but the DB
@@ -438,7 +466,21 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
                         file_path = existing["file_path"]
                         matched_files.add(existing["file_path"])
 
-                upsert_track(conn, artist_id, None, query, title, status, file_path, album=album)
+                payload["status"] = status
+                payload["file_path"] = file_path
+
+            # Now perform all database upserts
+            for payload in upsert_payloads:
+                upsert_track(
+                    conn,
+                    artist_id,
+                    None,
+                    payload["query"],
+                    payload["title"],
+                    payload["status"],
+                    payload["file_path"],
+                    album=payload["album"]
+                )
 
     return {
         "upserted": len(tracks),
@@ -592,7 +634,9 @@ def repair_collection_paths(name, is_playlist=False, dry_run=False):
     return results
 
 
-def _tracks_match_selection(track, track_fragments, all_tracks=False):
+def _tracks_match_selection(track, track_fragments, all_tracks=False, failed_only=False):
+    if failed_only:
+        return track["status"] == "failed"
     if all_tracks:
         return True
     if not track_fragments:
@@ -688,6 +732,7 @@ def reembed_collection(
     is_playlist=False,
     track_fragments=None,
     all_tracks=False,
+    failed_only=False,
     dry_run=False,
     progress_callback=None,
     threads=1,
@@ -737,7 +782,7 @@ def reembed_collection(
 
     selected = [
         track for track in tracks
-        if _tracks_match_selection(track, track_fragments, all_tracks)
+        if _tracks_match_selection(track, track_fragments, all_tracks, failed_only=failed_only)
     ]
     results["selected"] = len(selected)
     total = len(selected)
