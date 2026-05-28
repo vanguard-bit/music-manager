@@ -402,3 +402,24 @@ To ensure perfect grouping in apps like Navidrome and Symphonium, the resolver a
    If your tracklist query has different collaborator suffixes (e.g. `Lust For Life (with The Weeknd)` vs iTunes' `Lust for Life (feat. The Weeknd)`), the system automatically strips featuring/with phrases during matching. This enables perfect title matching and tag resolution.
 4. **Bootstrapping Path Collision Prevention & Self-Healing**:
    To prevent multiple tracks in the database from mapping to the same physical file on disk (which previously caused tag-embedding collisions), the bootstrapper enforces a strict **1-to-1 track-to-file path constraint**. Any existing duplicate mappings are automatically self-healed, downgraded to `pending`, and downloaded to separate files on the next `sync` run.
+
+### Navidrome & Symphonium Naming Compliance
+
+For media servers like **Navidrome** and players like **Symphonium** to successfully index and group songs under the same album, your folder layout and file names should follow standard, compliant directory structures.
+
+#### 1. Directory Structure Requirements
+Navidrome is built to work with standard music directory layouts and performs best when tracks are organized in the classic album-nested format:
+```
+music/
+└── artist/
+    └── <Artist Name>/
+        └── <Album Name>/
+            └── <Track#> - <Title>.<ext>
+```
+If all tracks are placed flat under a single `/mnt/hdd/music/artist/<Artist Name>/` directory, Navidrome lacks the directory-level album context and must rely solely on embedded tag metadata, leaving the library vulnerable to splitting if tags differ.
+
+#### 2. Key Metadata Tags for Album Recognition
+To ensure Navidrome/Symphonium groups songs under the same album, the following embedded tags must be **character-for-character identical** across all tracks of the release:
+* **`Album` (`\xa9alb` / `TALB`):** Must match exactly (e.g. `Born To Die – Paradise Edition (Special Version)` vs `Born to Die - The Paradise Edition` will cause a split).
+* **`AlbumArtist` (`aART` / `TPE2`):** Must be identical (e.g., if one track is `Lana Del Rey` and another is `Various Artists` or `Lana Del Rey & Cedric Gervais`, Navidrome will split the album. Make sure `AlbumArtist` is set uniformly to the primary release artist).
+* **`Date` (`\xa9day` / `TDRC`):** The release year must match exactly across all tracks. Varying track-level dates (e.g. `2012-01-01` vs `2012-01-27` on the same album) will split the album in Symphonium and Navidrome.
