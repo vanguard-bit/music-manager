@@ -44,6 +44,13 @@ def parse_track_query(track):
     return "", track.strip()
 
 
+def primary_artist(artist):
+    """First credited artist from a joint tracklist name (e.g. Spotify CSV)."""
+    if not artist:
+        return ""
+    return artist.split(",")[0].strip()
+
+
 def sanitize_filename(name):
     cleaned = re.sub(r'[<>:"/\\|?*]', "_", name)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
@@ -78,6 +85,10 @@ def clean_title_for_comparison(title):
         return ""
     text = title.lower()
     text = strip_featuring(text)
+    # Strip soundtrack / tie-in qualifiers (long Spotify names vs short store titles)
+    text = re.sub(r"\s*-\s*from\b.*$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*/\s*pop version\b.*$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*[\(\[]from\b.*?[\)\]]", "", text, flags=re.IGNORECASE)
     # Strip common remaster/year/deluxe/bonus/anniversary indicators in parentheses/brackets
     text = re.sub(r"\s*[\(\[](remastered|remaster|deluxe|bonus|anniversary|studio|mono|stereo|re-recorded|re-record|original|unreleased|explicit|clean|edited|edit)\b.*?[\)\]]", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\s+\b(remastered|remaster|deluxe|bonus|anniversary|studio|mono|stereo|re-recorded|re-record|original|unreleased|explicit|clean|edited|edit)\b.*$", "", text, flags=re.IGNORECASE)
@@ -184,7 +195,7 @@ def is_spurious_collection(collection_name, track_title=""):
 def passes_match_quality(expected_artist, tracklist_title, result):
     if not result:
         return False
-    if not artists_match(expected_artist, result.get("artistName", "")):
+    if not artists_match(primary_artist(expected_artist), result.get("artistName", "")):
         return False
     if is_spurious_collection(result.get("collectionName", ""), tracklist_title):
         return False
@@ -200,7 +211,7 @@ def _filter_quality_results(expected_artist, tracklist_title, results):
 
 def _score_album_collection(candidate, artist, album_name):
     score = 0
-    if artists_match(artist, candidate.get("artistName", "")):
+    if artists_match(primary_artist(artist), candidate.get("artistName", "")):
         score += 10
     if albums_match(album_name, candidate.get("collectionName", "")):
         score += 20
@@ -243,14 +254,15 @@ def _resolve_censored_track_fallback(artist, title):
     Fallback for tracks where direct iTunes song search is filtered or inconclusive.
     Walks the artist's album tracklists and fuzzy-matches the title.
     """
-    for col_id in _get_artist_collection_ids(artist):
+    lookup_artist = primary_artist(artist)
+    for col_id in _get_artist_collection_ids(lookup_artist):
         try:
             col_url = f"https://itunes.apple.com/lookup?id={col_id}&entity=song"
             track_results = fetch_json(col_url).get("results", [])
             for r in track_results:
                 if r.get("wrapperType") == "track" and r.get("kind") == "song":
                     track_name = r.get("trackName", "")
-                    if titles_match(title, track_name) and passes_match_quality(artist, title, r):
+                    if titles_match(title, track_name) and passes_match_quality(lookup_artist, title, r):
                         return r
         except Exception:
             continue
@@ -284,15 +296,17 @@ def resolve_track_on_album(artist, album, title):
     if not album:
         return None
 
+    lookup_artist = primary_artist(artist)
+
     # Strategy 1: Search album collections (original collection-first search)
     collections = sorted(
-        _search_album_collections(artist, album),
-        key=lambda candidate: _score_album_collection(candidate, artist, album),
+        _search_album_collections(lookup_artist, album),
+        key=lambda candidate: _score_album_collection(candidate, lookup_artist, album),
         reverse=True,
     )
 
     for collection in collections:
-        if _score_album_collection(collection, artist, album) < 0:
+        if _score_album_collection(collection, lookup_artist, album) < 0:
             continue
         if not albums_match(album, collection.get("collectionName", "")):
             continue
@@ -303,7 +317,7 @@ def resolve_track_on_album(artist, album, title):
             if track.get("wrapperType") != "track" or track.get("kind") != "song":
                 continue
             if titles_match(title, track.get("trackName", "")):
-                if passes_match_quality(artist, title, track):
+                if passes_match_quality(lookup_artist, title, track):
                     # Inject album's collectionName and releaseDate to ensure perfect uniformity across tracks
                     track_dict = dict(track)
                     track_dict["collectionName"] = collection.get("collectionName")
@@ -323,7 +337,7 @@ def resolve_track_on_album(artist, album, title):
 
     # Strategy 1.5: Fallback to listing all artist collections and matching by album name
     # (very useful for explicit or keyword-filtered albums like Lana Del Rey's "Lust for Life")
-    for col_id in _get_artist_collection_ids(artist):
+    for col_id in _get_artist_collection_ids(lookup_artist):
         try:
             col_url = f"https://itunes.apple.com/lookup?id={col_id}"
             col_res = fetch_json(col_url).get("results", [])
@@ -334,7 +348,7 @@ def resolve_track_on_album(artist, album, title):
                         if track.get("wrapperType") != "track" or track.get("kind") != "song":
                             continue
                         if titles_match(title, track.get("trackName", "")):
-                            if passes_match_quality(artist, title, track):
+                            if passes_match_quality(lookup_artist, title, track):
                                 track_dict = dict(track)
                                 track_dict["collectionName"] = col.get("collectionName")
                                 if "releaseDate" in col:
@@ -345,7 +359,7 @@ def resolve_track_on_album(artist, album, title):
 
     # Strategy 2: Fallback to searching the song directly to locate its collection (e.g. for explicit releases)
     try:
-        song_match = search_itunes(artist, title)
+        song_match = search_itunes(lookup_artist, title)
         if song_match and albums_match(album, song_match.get("collectionName", "")):
             collection_id = song_match.get("collectionId")
             if collection_id:
@@ -361,7 +375,7 @@ def resolve_track_on_album(artist, album, title):
                         if track.get("wrapperType") != "track" or track.get("kind") != "song":
                             continue
                         if titles_match(title, track.get("trackName", "")):
-                            if passes_match_quality(artist, title, track):
+                            if passes_match_quality(lookup_artist, title, track):
                                 track_dict = dict(track)
                                 track_dict["collectionName"] = collection.get("collectionName")
                                 if "releaseDate" in collection:
@@ -376,11 +390,12 @@ def resolve_track_on_album(artist, album, title):
 @lru_cache(maxsize=512)
 def resolve_itunes_metadata(artist, title, album=None):
     """Prefer album-scoped lookup when album is known, else per-track search."""
+    lookup_artist = primary_artist(artist)
     if album:
-        match = resolve_track_on_album(artist, album, title)
+        match = resolve_track_on_album(lookup_artist, album, title)
         if match:
             return match
-    return search_itunes(artist, title)
+    return search_itunes(lookup_artist, title)
 
 
 def clear_metadata_caches():
@@ -428,54 +443,85 @@ def fetch_cover_for_match(match):
     return _fetch_album_art_by_url(art_url)
 
 
+_TRACKLIST_EXTRA_SUFFIX = re.compile(
+    r"^[\s/\-–—:]*(from\b.+|pop version\b.*|soundtrack\b.*|"
+    r"original motion picture\b.*|motion picture\b.*)$",
+    re.IGNORECASE,
+)
+
+
+def _substring_suffix_allowed(suffix):
+    if not suffix:
+        return True
+    if suffix[0] in "([{-/\\":
+        return True
+    if suffix.startswith(("feat", "with", "remix", "mix", "from ")):
+        return True
+    if any(sep in suffix for sep in ("-", "–", "—", "~", ":")):
+        return True
+    if _TRACKLIST_EXTRA_SUFFIX.match(suffix):
+        return True
+    return False
+
+
+def _forward_substring_match(expected_title, candidate_title):
+    """Tracklist title is contained in the iTunes title (extra text on store side)."""
+    exp_norm = clean_title_for_comparison(expected_title)
+    cand_norm = clean_title_for_comparison(candidate_title)
+    if not exp_norm or not cand_norm or exp_norm not in cand_norm:
+        return False
+    if exp_norm == cand_norm:
+        return True
+
+    exp_lower = expected_title.lower()
+    cand_lower = candidate_title.lower()
+    if exp_lower not in cand_lower:
+        return False
+    suffix = cand_lower[cand_lower.find(exp_lower) + len(exp_lower) :].strip()
+    return _substring_suffix_allowed(suffix)
+
+
+_REVERSE_TITLE_EXTRA = re.compile(
+    r"^\s*[-–—/].*\b(from|pop version|soundtrack|motion picture)\b",
+    re.IGNORECASE,
+)
+
+
+def _reverse_substring_match(expected_title, candidate_title):
+    """iTunes title is contained in a longer tracklist title (soundtrack descriptors only)."""
+    exp_norm = clean_title_for_comparison(expected_title)
+    cand_norm = clean_title_for_comparison(candidate_title)
+    if not exp_norm or not cand_norm or cand_norm not in exp_norm:
+        return False
+    if exp_norm == cand_norm:
+        return True
+
+    exp_lower = expected_title.lower()
+    cand_lower = candidate_title.lower()
+    if cand_lower not in exp_lower:
+        return False
+    suffix = exp_lower[exp_lower.find(cand_lower) + len(cand_lower) :].strip()
+    if not suffix:
+        return True
+    if "remix" in suffix or "radio edit" in suffix:
+        return False
+    return bool(_REVERSE_TITLE_EXTRA.search(suffix) or _TRACKLIST_EXTRA_SUFFIX.match(suffix))
+
+
 def is_valid_substring_match(expected_title, candidate_title):
     """
     Verify if a candidate title is a valid version/remix of expected title,
     rather than a completely different song (like 'Cherry Blossom' for 'Cherry').
     """
-    exp_norm = clean_title_for_comparison(expected_title)
-    cand_norm = clean_title_for_comparison(candidate_title)
-    if not exp_norm or not cand_norm or exp_norm not in cand_norm:
-        return False
-    
-    # If they are exactly equal, it's a match
-    if exp_norm == cand_norm:
-        return True
-        
-    # Check original candidate title format
-    # The extra text in candidate must be inside parentheticals, brackets, or after a separator like '-' or 'feat'
-    cand_lower = candidate_title.lower()
-    exp_lower = expected_title.lower()
-    
-    if exp_lower in cand_lower:
-        start_idx = cand_lower.find(exp_lower)
-        end_idx = start_idx + len(exp_lower)
-        
-        # Get the suffix (characters after the expected title)
-        suffix = cand_lower[end_idx:].strip()
-        if not suffix:
-            return True
-            
-        # Suffix must start with a parenthetical, bracket, hyphen, or version indicator
-        if suffix[0] in "([{-/\\":
-            return True
-        if suffix.startswith("feat") or suffix.startswith("with") or suffix.startswith("remix") or suffix.startswith("mix"):
-            return True
-            
-        # Check if there is a hyphen or separator in the suffix
-        if any(sep in suffix for sep in ("-", "–", "—", "~", ":")):
-            return True
-            
-        # If it's just plain words (like "blossom" in "cherry blossom"), it's not a match!
-        return False
-        
-    return False
+    return _forward_substring_match(expected_title, candidate_title) or _reverse_substring_match(
+        expected_title, candidate_title
+    )
 
 
 @lru_cache(maxsize=256)
 def search_itunes(artist, title):
-    clean_artist = artist.split(",")[0].strip() if artist else ""
-    term = f"{clean_artist} {title}".strip()
+    lookup_artist = primary_artist(artist)
+    term = f"{lookup_artist} {title}".strip()
     url = "https://itunes.apple.com/search?" + urllib.parse.urlencode(
         {"term": term, "media": "music", "entity": "song", "limit": 25}
     )
@@ -485,7 +531,7 @@ def search_itunes(artist, title):
     except Exception:
         results = []
 
-    results = _filter_quality_results(artist, title, results)
+    results = _filter_quality_results(lookup_artist, title, results)
 
     # 1. First Pass: Try exact normalized match (supporting wildcard censorship)
     for result in results:
@@ -508,11 +554,113 @@ def search_itunes(artist, title):
             return result
 
     # 4. Fallback Pass: Deep Artist Lookup for Censored Keywords
-    fallback_match = _resolve_censored_track_fallback(artist, title)
+    fallback_match = _resolve_censored_track_fallback(lookup_artist, title)
     if fallback_match:
         return fallback_match
 
     return None
+
+
+def _uniform_collection_artist(m4a_path, artist):
+    """Album artist for Navidrome grouping: collection folder under artist/, else tracklist artist."""
+    uniform = artist
+    try:
+        parent_dir = os.path.dirname(m4a_path)
+        parent_name = os.path.basename(parent_dir)
+        grandparent_name = os.path.basename(os.path.dirname(parent_dir))
+        if grandparent_name == "artist" and parent_name:
+            uniform = parent_name
+    except Exception:
+        pass
+    return uniform
+
+
+def _embed_tracklist_metadata(m4a_path, artist, title, album=None):
+    """Embed tags from tracklist/CSV when iTunes has no catalog entry."""
+    if not title or (not artist and not album):
+        return False, m4a_path
+
+    track_artist = primary_artist(artist) if artist else _uniform_collection_artist(m4a_path, "")
+    album_to_use = album or ""
+    canonical_title = title
+    album_artist = _uniform_collection_artist(m4a_path, track_artist)
+
+    synced_lyrics = fetch_synced_lyrics(
+        track_artist,
+        canonical_title,
+        album_to_use or None,
+    )
+
+    audio = MP4(m4a_path)
+    if audio.tags is None:
+        audio.add_tags()
+    else:
+        audio.tags.clear()
+
+    audio[M4A_TAG_PRESET["title"]] = [canonical_title]
+    audio[M4A_TAG_PRESET["artist"]] = [track_artist]
+    if album_to_use:
+        audio[M4A_TAG_PRESET["album"]] = [album_to_use]
+    audio[M4A_TAG_PRESET["albumartist"]] = [album_artist]
+    audio[M4A_TAG_PRESET["explicit"]] = (2,)
+
+    if synced_lyrics:
+        audio[M4A_TAG_PRESET["lyrics"]] = [synced_lyrics]
+
+    audio.save()
+
+    canonical_name = sanitize_filename(canonical_title)
+    artist_dir = os.path.dirname(m4a_path)
+    final_path = os.path.join(artist_dir, f"{canonical_name}.m4a")
+
+    if os.path.abspath(final_path) != os.path.abspath(m4a_path):
+        if os.path.exists(final_path):
+            os.remove(final_path)
+        os.rename(m4a_path, final_path)
+        m4a_path = final_path
+
+    if synced_lyrics:
+        lrc_path = os.path.splitext(m4a_path)[0] + ".lrc"
+        with open(lrc_path, "w", encoding="utf-8") as handle:
+            handle.write(synced_lyrics)
+
+    cleanup_track_artifacts(m4a_path)
+    return True, m4a_path
+
+
+def _infer_album_year_from_siblings(m4a_path, album_name):
+    """Return most common year among sibling tracks sharing same album tag."""
+    if not album_name:
+        return None
+    directory = os.path.dirname(m4a_path)
+    if not os.path.isdir(directory):
+        return None
+
+    counts = {}
+    for filename in os.listdir(directory):
+        if not filename.lower().endswith(".m4a"):
+            continue
+        candidate = os.path.join(directory, filename)
+        try:
+            audio = MP4(candidate)
+        except Exception:
+            continue
+        candidate_album = (audio.get(M4A_TAG_PRESET["album"], [""]) or [""])[0]
+        if not isinstance(candidate_album, str):
+            continue
+        if normalize_for_match(candidate_album) != normalize_for_match(album_name):
+            continue
+        year = (audio.get(M4A_TAG_PRESET["date"], [""]) or [""])[0]
+        if not isinstance(year, str):
+            continue
+        year = str(year).strip()[:4]
+        if len(year) != 4 or not year.isdigit():
+            continue
+        counts[year] = counts.get(year, 0) + 1
+
+    if not counts:
+        return None
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
 
 
 def fetch_synced_lyrics(artist, title, album=None):
@@ -560,7 +708,7 @@ def embed_m4a_metadata(m4a_path, artist, title, album=None):
     except Exception:
         match = None
     if not match:
-        return False, m4a_path
+        return _embed_tracklist_metadata(m4a_path, artist, title, album)
 
     cover_data = fetch_cover_for_match(match)
 
@@ -585,26 +733,15 @@ def embed_m4a_metadata(m4a_path, artist, title, album=None):
         audio[M4A_TAG_PRESET["album"]] = [album_to_use]
 
     # Ensure Album Artist (aART) is character-for-character identical across all tracks in the collection
-    # We prioritize the parent folder name when under artist/ to guarantee Navidrome and Symphonium grouping.
-    uniform_fallback_artist = artist
-    grandparent_name = None
-    parent_name = None
-    try:
-        parent_dir = os.path.dirname(m4a_path)
-        parent_name = os.path.basename(parent_dir)
-        grandparent_name = os.path.basename(os.path.dirname(parent_dir))
-        if grandparent_name == "artist" and parent_name:
-            uniform_fallback_artist = parent_name
-    except Exception:
-        pass
-
+    uniform_fallback_artist = _uniform_collection_artist(m4a_path, artist)
     album_artist = match.get("collectionArtistName")
+    parent_name = os.path.basename(os.path.dirname(m4a_path))
+    grandparent_name = os.path.basename(os.path.dirname(os.path.dirname(m4a_path)))
     if grandparent_name == "artist" and parent_name:
-        # Override with uniform artist to ensure no album splits under the artist folder
         album_artist = uniform_fallback_artist
     elif not album_artist:
         album_artist = uniform_fallback_artist
-        
+
     audio[M4A_TAG_PRESET["albumartist"]] = [album_artist]
 
     genre = match.get("primaryGenreName", "")
@@ -618,6 +755,10 @@ def embed_m4a_metadata(m4a_path, artist, title, album=None):
     if release_date:
         # Extract only the year (first 4 characters of YYYY-MM-DD or split by dash/T)
         year = release_date.split("T")[0].split("-")[0].strip()
+        sibling_year = _infer_album_year_from_siblings(m4a_path, album_to_use)
+        if sibling_year and year and sibling_year != year:
+            # Keep album year uniform when iTunes returns divergent track release year.
+            year = sibling_year
         if year:
             audio[M4A_TAG_PRESET["date"]] = [year]
 
@@ -691,7 +832,7 @@ def cleanup_track_artifacts(audio_path):
 
 
 def cleanup_artist_dir(artist_dir, audio_ext="m4a"):
-    allowed = {f".{audio_ext.lower()}", ".lrc", ".csv", ".txt", ".spotdl", ".jpg", ".jpeg", ".png"}
+    allowed = {f".{audio_ext.lower()}", ".lrc", ".csv", ".txt", ".m3u", ".spotdl", ".jpg", ".jpeg", ".png"}
     for filename in os.listdir(artist_dir):
         path = os.path.join(artist_dir, filename)
         if not os.path.isfile(path):

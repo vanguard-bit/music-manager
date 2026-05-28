@@ -12,8 +12,8 @@ music_manager/
 ├── config.py         paths and credentials
 ├── database.py       SQLite schema, CRUD, bootstrap/sync/collection logic
 ├── metadata.py       iTunes API, LRCLIB lyrics, Mutagen embedding
-├── downloader.py     yt-dlp subprocess runner, hardlink deduplicator, concurrent queue
-├── cli.py            argparse frontend (sync/bootstrap/status/list/remove/repair-paths/re-embed)
+├── downloader.py     yt-dlp subprocess runner, reference-only playlist resolver, concurrent queue
+├── cli.py            argparse frontend (sync/bootstrap/status/list/remove/delete/repair-paths/re-embed/export-m3u/cleanup-playlist-links)
 └── tui.py            Rich interactive TUI (artists/playlists browser)
 ```
 
@@ -40,15 +40,16 @@ Tracklist (CSV / TXT)
         ▼
   run_yt_download()            ← downloader.py
    • query DB for pending tracks
-   • build completed tracks cache (memory map of canonical titles)
+   • build completed tracks cache (memory map by full query)
    • ThreadPoolExecutor (N threads)
         │
         ├── download_single_track()
         │    • check DB (already completed in this collection?)
-        │    • try hardlink deduplication from cache (instantly skip download)
+        │    • reference-only playlist dedup (reuse canonical path, no duplicate file path)
         │    • check iTunes canonical path (already embedded?)
         │    • check expected path (already exists?)
         │    • run yt-dlp subprocess
+        │    • punctuation-only title fallback retry with album context (single retry)
         │
         └── embed_track_task()      (sequential executor, 1 thread)
              • resolve_itunes_metadata()  ← metadata.py (album-first, lru_cache)
@@ -59,6 +60,7 @@ Tracklist (CSV / TXT)
              • write .lrc file
              • cleanup_track_artifacts()
              • UPDATE tracks SET status='completed'
+   • playlist sync auto-exports `<playlist>.m3u` + `<playlist>.missing.csv`
 
   reembed_collection()         ← database.py (optional ThreadPoolExecutor)
    • select tracks (--all | --track fragments)
@@ -77,6 +79,8 @@ Tracklist (CSV / TXT)
 ```
 resolve_itunes_metadata(artist, title, album?)
         │
+        ├─ primary_artist(artist) for all iTunes API calls (joint CSV names)
+        │
         ├─ album set? ──► resolve_track_on_album()
         │                    • _search_album_collections (cached)
         │                    • _get_album_tracks per matching collection (cached)
@@ -85,9 +89,11 @@ resolve_itunes_metadata(artist, title, album?)
         └─ miss / no album ──► search_itunes(artist, title)
                                   • quality filter, title match passes
                                   • censored-keyword album walk fallback
+                                  • soundtrack/long-title normalization + safe reverse substring
 
 embed_m4a_metadata()
         • resolve_itunes_metadata
+        • on miss: _embed_tracklist_metadata (CSV artist + album from DB, LRCLIB lyrics)
         • fetch_cover_for_match()  → _fetch_album_art_cached(collectionId)
         • resolve_canonical_title (uncensored tracklist override)
         • fetch_synced_lyrics
@@ -140,24 +146,25 @@ To keep playlists separate but structured:
 - `get_collection_dir(name, is_playlist)` resolves folder paths dynamically based on collection type.
 - CLI subcommands (sync, bootstrap, status, remove) support the `-p`/`--playlist` flag, isolating DB queries by querying matching `is_playlist` values in the `artists` table.
 
-### Space-saving Hardlink Deduplication (Memory Cache)
+### Reference-only Playlist Deduplication (Memory Cache)
 
-To save massive disk space and bypass downloads for tracks already in the library:
-1. **Memory-Driven Cache:** Before starting a sync queue, `run_yt_download` builds an in-memory cache (`completed_cache`) mapping lowercase canonical titles and search queries to their absolute physical paths on disk.
+To avoid duplicate indexed paths in Navidrome/Symphonium while still avoiding re-downloads:
+1. **Memory-Driven Cache:** Before starting a sync queue, `run_yt_download` builds an in-memory cache (`completed_cache`) mapping each completed track's full **`Artist - Title` query** (lowercased) to its file path — never title alone, so e.g. Billie Eilish and Lana Del Rey both having "The Greatest" cannot collide.
 2. **Deduplication Hook:** During `download_single_track`, if a matching key is found in the cache:
-   - Music Manager creates a physical **hardlink** from the existing file to the playlist directory.
-   - It also hardlinks the sidecar `.lrc` lyrics file if present.
-   - It updates the database status to `completed` with the new expected path.
-   - It completely skips downloading and embedding, taking under 1 microsecond and using **0 bytes of additional disk space**!
+   - In playlist sync, Music Manager reuses the canonical artist file path directly (no playlist audio copy/hardlink).
+   - It updates playlist rows to `completed` with that canonical path.
+   - It skips downloading and embedding.
 
 ### Duplicate prevention (Four-layer check)
 
 Before triggering yt-dlp, `download_single_track` checks four things in order:
 
 1. **Database** — if the DB row has `status = 'completed'` and `file_path` exists on disk for this collection, skip.
-2. **Hardlink Cache** — if the track is completed elsewhere in the library, hardlink it instantly and skip.
+2. **Reference Cache** — if the track is completed elsewhere in the library, reuse canonical file path and skip download. Reused file names may differ from raw query title; logs call this out as canonical-title reuse.
 3. **iTunes canonical path** — call `search_itunes` to find the canonical track name, check if that file exists. Catches tracks that were renamed after embedding.
 4. **Expected path** — check the sanitized output path (`{title}.m4a`). Catches partially-downloaded files.
+
+If yt-dlp returns no result for punctuation-only titles (no alphanumeric characters), downloader retries once with an album-context query (`<artist> <album> intro`) before marking failure.
 
 ### Re-embed vs sync embed
 
@@ -168,6 +175,11 @@ Before triggering yt-dlp, `download_single_track` checks four things in order:
 | Parallelism | Download threads; embed serial | `--threads` on embed |
 | Artwork | Per track (cached per album in-process) | Same 1200×1200, cached per `collectionId` |
 | Status filter | `!= completed` | Any status with a file on disk |
+
+### Legacy note (stale behavior)
+
+Older revisions used playlist hardlinks (`playlist/<name>/*.m4a`) for deduplication.  
+That model is now stale/deprecated in favor of reference-only playlists with M3U export.
 
 `sync` does **not** re-embed completed tracks. Use `re-embed` for tag fixes on existing files.
 

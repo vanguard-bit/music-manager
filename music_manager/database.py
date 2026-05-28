@@ -6,6 +6,11 @@ import glob
 from contextlib import contextmanager
 from music_manager.config import DB_PATH, MUSIC_DIR
 
+
+class CollectionNameConflictError(Exception):
+    """Artist and playlist collection names must be globally unique."""
+
+
 @contextmanager
 def get_db_connection():
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
@@ -74,21 +79,38 @@ def get_collection_dir(name, is_playlist=False):
     return os.path.join(MUSIC_DIR, "artist", sanitized)
 
 def get_or_create_collection(conn, name, is_playlist=False):
-    """Checks if collection exists in artists table; if not, inserts it with correct is_playlist flag."""
+    """Return the collection id, creating it if needed.
+
+    Collection names are globally unique: an artist and a playlist cannot share
+    the same display name (use e.g. ``chill-spotify`` for the playlist folder).
+    """
     cursor = conn.cursor()
-    # Match on BOTH name AND is_playlist so a playlist named identically to an
-    # artist (or a stale row with the wrong flag) is never silently reused.
+    want_playlist = 1 if is_playlist else 0
     cursor.execute(
-        "SELECT id FROM artists WHERE name = ? AND is_playlist = ?",
-        (name, 1 if is_playlist else 0),
+        "SELECT id, is_playlist FROM artists WHERE name = ?",
+        (name,),
     )
-    row = cursor.fetchone()
-    if row:
-        return row["id"]
+    rows = cursor.fetchall()
+    if len(rows) > 1:
+        raise CollectionNameConflictError(
+            f"Database has multiple collections named '{name}' (artist and playlist). "
+            f"Remove or rename one (e.g. playlist folder '{name}-playlist') before continuing."
+        )
+    if rows:
+        row = rows[0]
+        if int(row["is_playlist"] or 0) == want_playlist:
+            return row["id"]
+        existing_kind = "playlist" if row["is_playlist"] else "artist"
+        requested_kind = "playlist" if is_playlist else "artist"
+        raise CollectionNameConflictError(
+            f"Cannot create {requested_kind} '{name}': an {existing_kind} with that name "
+            f"already exists. Rename the {requested_kind} (e.g. '{name}-playlist') or "
+            f"remove/rename the existing {existing_kind}."
+        )
     sanitized = sanitize_artist_name(name)
     cursor.execute(
         "INSERT INTO artists (name, sanitized_name, is_playlist) VALUES (?, ?, ?)",
-        (name, sanitized, 1 if is_playlist else 0)
+        (name, sanitized, want_playlist),
     )
     return cursor.lastrowid
 
@@ -127,6 +149,17 @@ def get_pending_tracks(conn, artist_id):
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM tracks WHERE artist_id = ? AND status != 'completed'", (artist_id,))
     return [dict(row) for row in cursor.fetchall()]
+
+
+def count_tracks_by_file_path(file_path):
+    """Return number of DB rows currently referencing an exact file path."""
+    if not file_path:
+        return 0
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) AS n FROM tracks WHERE file_path = ?", (file_path,))
+        row = cursor.fetchone()
+        return int(row["n"] if row else 0)
 
 def get_all_artist_stats() -> list:
     """Return per-artist track counts (total/completed/pending/failed), ordered by name.
@@ -353,13 +386,33 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
                     for row in stale_to_delete:
                         fp = row["file_path"]
                         if fp:
-                            if os.path.exists(fp):
+                            safe_to_delete_file = True
+                            if is_playlist:
+                                # In reference-only mode, playlist rows can point to canonical
+                                # artist files outside playlist/<name>; never delete external files.
+                                try:
+                                    safe_to_delete_file = os.path.commonpath(
+                                        [os.path.abspath(fp), os.path.abspath(artist_dir)]
+                                    ) == os.path.abspath(artist_dir)
+                                except Exception:
+                                    safe_to_delete_file = False
+                            if safe_to_delete_file:
+                                # Shared-reference guard: keep physical file when any other row
+                                # still references this path (playlist or artist).
+                                cursor.execute(
+                                    "SELECT COUNT(*) AS n FROM tracks WHERE file_path = ? AND id != ?",
+                                    (fp, row["id"]),
+                                )
+                                refs = cursor.fetchone()
+                                if refs and int(refs["n"]) > 0:
+                                    safe_to_delete_file = False
+                            if safe_to_delete_file and os.path.exists(fp):
                                 try:
                                     os.remove(fp)
                                 except Exception:
                                     pass
                             lrc = os.path.splitext(fp)[0] + ".lrc"
-                            if os.path.exists(lrc):
+                            if safe_to_delete_file and os.path.exists(lrc):
                                 try:
                                     os.remove(lrc)
                                 except Exception:
@@ -565,6 +618,13 @@ def _resolve_source_audio_path(collection_dir, file_path, query, title):
     """Find the audio file for a track inside a collection directory."""
     from music_manager.metadata import titles_match
 
+    if file_path and os.path.exists(file_path):
+        # Reference-only playlists may point outside playlist/<name>/ to artist paths.
+        if _path_within_dir(file_path, collection_dir):
+            return file_path
+        if "playlist" in os.path.abspath(collection_dir).lower():
+            return file_path
+
     if file_path and os.path.exists(file_path) and _path_within_dir(file_path, collection_dir):
         return file_path
 
@@ -589,6 +649,125 @@ def _rename_track_files(source_path, dest_path):
         if os.path.exists(dest_lrc):
             os.remove(dest_lrc)
         os.rename(source_lrc, dest_lrc)
+
+
+def export_playlist_m3u(name, fail_on_missing=False):
+    """Export playlist tracks to <playlist>/<name>.m3u and missing report.
+
+    Includes only tracks with existing file paths in the M3U.
+    Missing/unresolved entries are emitted to <name>.missing.csv.
+    """
+    init_db()
+    playlist_dir = get_collection_dir(name, is_playlist=True)
+    if not os.path.isdir(playlist_dir):
+        raise FileNotFoundError(f"Collection directory not found: {playlist_dir}")
+
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id FROM artists WHERE name = ? AND is_playlist = 1",
+            (name,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise LookupError(f"Collection '{name}' not found in the database.")
+        artist_id = row["id"]
+
+        cursor.execute(
+            "SELECT id, query, title, file_path, status FROM tracks WHERE artist_id = ? ORDER BY id",
+            (artist_id,),
+        )
+        tracks = cursor.fetchall()
+
+    m3u_path = os.path.join(playlist_dir, f"{name}.m3u")
+    missing_csv_path = os.path.join(playlist_dir, f"{name}.missing.csv")
+
+    exported = 0
+    missing = []
+    with open(m3u_path, "w", encoding="utf-8") as m3u:
+        m3u.write("#EXTM3U\n")
+        for track in tracks:
+            fp = track["file_path"]
+            if fp and os.path.exists(fp):
+                m3u.write(f"{fp}\n")
+                exported += 1
+            else:
+                reason = "missing_file_path" if not fp else "file_not_found"
+                missing.append((track["query"], track["title"], track["status"], reason, fp or ""))
+
+    with open(missing_csv_path, "w", encoding="utf-8", newline="") as mf:
+        writer = csv.writer(mf)
+        writer.writerow(["query", "title", "status", "reason", "file_path"])
+        for row in missing:
+            writer.writerow(row)
+
+    if fail_on_missing and missing:
+        raise RuntimeError(f"{len(missing)} unresolved track(s); see {missing_csv_path}")
+
+    return {
+        "m3u_path": m3u_path,
+        "missing_csv_path": missing_csv_path,
+        "exported": exported,
+        "missing": len(missing),
+        "total": len(tracks),
+    }
+
+
+def cleanup_playlist_links(name, dry_run=False):
+    """Remove legacy playlist-local audio/lrc files after reference-mode migration."""
+    init_db()
+    playlist_dir = get_collection_dir(name, is_playlist=True)
+    if not os.path.isdir(playlist_dir):
+        raise FileNotFoundError(f"Collection directory not found: {playlist_dir}")
+
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id FROM artists WHERE name = ? AND is_playlist = 1",
+            (name,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise LookupError(f"Collection '{name}' not found in the database.")
+        artist_id = row["id"]
+        cursor.execute(
+            "SELECT query, file_path, status FROM tracks WHERE artist_id = ?",
+            (artist_id,),
+        )
+        tracks = cursor.fetchall()
+
+    unresolved = []
+    for track in tracks:
+        fp = track["file_path"]
+        if track["status"] == "completed" and (not fp or not os.path.exists(fp)):
+            unresolved.append(track["query"])
+    if unresolved:
+        raise RuntimeError(
+            f"Playlist has {len(unresolved)} completed track(s) without valid paths; "
+            "run sync/export first."
+        )
+
+    removed_audio = 0
+    removed_lrc = 0
+    for filename in os.listdir(playlist_dir):
+        full = os.path.join(playlist_dir, filename)
+        if not os.path.isfile(full):
+            continue
+        if filename.lower().endswith(".m4a"):
+            if not dry_run:
+                os.remove(full)
+            removed_audio += 1
+            lrc = os.path.splitext(full)[0] + ".lrc"
+            if os.path.exists(lrc):
+                if not dry_run:
+                    os.remove(lrc)
+                removed_lrc += 1
+
+    return {
+        "removed_audio": removed_audio,
+        "removed_lrc": removed_lrc,
+        "dry_run": dry_run,
+    }
 
 
 def repair_collection_paths(name, is_playlist=False, dry_run=False):
@@ -672,6 +851,18 @@ def repair_collection_paths(name, is_playlist=False, dry_run=False):
                     results["failed"].append(
                         {"query": query, "reason": "no audio file found in collection folder"}
                     )
+                    continue
+
+                # Reference-only playlists may point to canonical artist files.
+                # Never rename/move external files from playlist repair.
+                if is_playlist and not _path_within_dir(source_path, collection_dir):
+                    if current_path != source_path and not dry_run:
+                        conn.execute(
+                            "UPDATE tracks SET file_path = ? WHERE id = ?",
+                            (source_path, track["id"]),
+                        )
+                        results["db_updated"] += 1
+                    results["unchanged"] += 1
                     continue
 
                 if os.path.abspath(source_path) != os.path.abspath(expected_path):

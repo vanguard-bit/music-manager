@@ -886,3 +886,177 @@ def test_database_auto_schema_upgrade(tmp_path):
             row = cursor.fetchone()
             assert row["name"] == "Lana Del Rey"
             assert row["is_playlist"] == 0
+
+
+def test_collection_name_conflict_artist_vs_playlist(tmp_path):
+    test_db_path = tmp_path / "music_manager.db"
+    with patch("music_manager.database.DB_PATH", str(test_db_path)):
+        from music_manager.database import (
+            init_db,
+            get_db_connection,
+            get_or_create_collection,
+            CollectionNameConflictError,
+        )
+
+        init_db()
+        with get_db_connection() as conn:
+            with conn:
+                get_or_create_collection(conn, "chill", is_playlist=False)
+            with pytest.raises(CollectionNameConflictError, match="chill"):
+                get_or_create_collection(conn, "chill", is_playlist=True)
+
+
+def test_export_playlist_m3u_writes_existing_and_missing(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+        from music_manager.database import (
+            init_db, get_db_connection, get_or_create_collection, upsert_track, export_playlist_m3u
+        )
+        init_db()
+        playlist_dir = test_music_dir / "playlist" / "Current"
+        playlist_dir.mkdir(parents=True)
+        artist_dir = test_music_dir / "artist" / "Akon"
+        artist_dir.mkdir(parents=True)
+        audio = artist_dir / "Lonely.m4a"
+        audio.write_bytes(b"a")
+
+        with get_db_connection() as conn:
+            with conn:
+                pid = get_or_create_collection(conn, "Current", is_playlist=True)
+                upsert_track(conn, pid, None, "Akon - Lonely", "Lonely", "completed", str(audio))
+                upsert_track(conn, pid, None, "Akon - Smack That", "Smack That", "pending", None)
+
+        result = export_playlist_m3u("Current")
+        assert result["exported"] == 1
+        assert result["missing"] == 1
+        assert os.path.exists(result["m3u_path"])
+        assert os.path.exists(result["missing_csv_path"])
+        assert "Lonely.m4a" in open(result["m3u_path"], encoding="utf-8").read()
+
+
+def test_cleanup_playlist_links_removes_local_audio_only(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+        from music_manager.database import (
+            init_db, get_db_connection, get_or_create_collection, upsert_track, cleanup_playlist_links
+        )
+        init_db()
+        playlist_dir = test_music_dir / "playlist" / "Current"
+        playlist_dir.mkdir(parents=True)
+        artist_dir = test_music_dir / "artist" / "Akon"
+        artist_dir.mkdir(parents=True)
+        canonical = artist_dir / "Lonely.m4a"
+        canonical.write_bytes(b"a")
+        local_audio = playlist_dir / "Lonely.m4a"
+        local_lrc = playlist_dir / "Lonely.lrc"
+        local_audio.write_bytes(b"a")
+        local_lrc.write_text("l")
+
+        with get_db_connection() as conn:
+            with conn:
+                pid = get_or_create_collection(conn, "Current", is_playlist=True)
+                upsert_track(conn, pid, None, "Akon - Lonely", "Lonely", "completed", str(canonical))
+
+        dry = cleanup_playlist_links("Current", dry_run=True)
+        assert dry["removed_audio"] == 1
+        assert local_audio.exists()
+
+        result = cleanup_playlist_links("Current", dry_run=False)
+        assert result["removed_audio"] == 1
+        assert not local_audio.exists()
+        assert not local_lrc.exists()
+        assert canonical.exists()
+
+
+def test_playlist_sync_delete_does_not_remove_canonical_artist_file(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+        from music_manager.database import (
+            init_db, get_db_connection, get_or_create_collection, upsert_track, bootstrap_collection
+        )
+        init_db()
+
+        playlist_dir = test_music_dir / "playlist" / "Current"
+        playlist_dir.mkdir(parents=True)
+        (playlist_dir / "tracks.txt").write_text("", encoding="utf-8")
+
+        artist_dir = test_music_dir / "artist" / "Akon"
+        artist_dir.mkdir(parents=True)
+        canonical = artist_dir / "Lonely.m4a"
+        canonical.write_bytes(b"a")
+        (artist_dir / "Lonely.lrc").write_text("l", encoding="utf-8")
+
+        with get_db_connection() as conn:
+            with conn:
+                pid = get_or_create_collection(conn, "Current", is_playlist=True)
+                upsert_track(
+                    conn, pid, None, "Akon - Lonely", "Lonely", "completed", str(canonical)
+                )
+
+        result = bootstrap_collection("Current", is_playlist=True, sync_delete=True)
+        assert result["removed"] == 1
+        assert canonical.exists(), "canonical artist audio must not be deleted by playlist prune"
+        assert (artist_dir / "Lonely.lrc").exists(), "canonical lyrics must not be deleted by playlist prune"
+
+
+def test_artist_sync_delete_does_not_remove_file_referenced_by_playlist(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+    with patch("music_manager.database.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.database.DB_PATH", str(test_db_path)), \
+         patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
+         patch("music_manager.config.DB_PATH", str(test_db_path)):
+        from music_manager.database import (
+            init_db, get_db_connection, get_or_create_collection, upsert_track, bootstrap_collection
+        )
+        init_db()
+
+        lana_dir = test_music_dir / "artist" / "Lana Del Rey"
+        lana_dir.mkdir(parents=True)
+        (lana_dir / "tracks.txt").write_text("", encoding="utf-8")
+
+        playlist_dir = test_music_dir / "playlist" / "current"
+        playlist_dir.mkdir(parents=True)
+
+        canonical = lana_dir / "Blue Banisters.m4a"
+        canonical.write_bytes(b"a")
+        canonical_lrc = lana_dir / "Blue Banisters.lrc"
+        canonical_lrc.write_text("l", encoding="utf-8")
+
+        with get_db_connection() as conn:
+            with conn:
+                artist_id = get_or_create_collection(conn, "Lana Del Rey", is_playlist=False)
+                playlist_id = get_or_create_collection(conn, "current", is_playlist=True)
+                upsert_track(
+                    conn, artist_id, None,
+                    "Lana Del Rey - Blue Banisters", "Blue Banisters", "completed", str(canonical)
+                )
+                upsert_track(
+                    conn, playlist_id, None,
+                    "Lana Del Rey - Blue Banisters", "Blue Banisters", "completed", str(canonical)
+                )
+
+        result = bootstrap_collection("Lana Del Rey", is_playlist=False, sync_delete=True)
+        assert result["removed"] == 1
+        assert canonical.exists(), "artist prune must not delete shared canonical file"
+        assert canonical_lrc.exists(), "artist prune must not delete shared lyrics file"
+
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT COUNT(*) AS n FROM tracks t JOIN artists a ON t.artist_id=a.id "
+                "WHERE a.name='current' AND a.is_playlist=1"
+            )
+            assert cursor.fetchone()["n"] == 1

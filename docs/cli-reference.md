@@ -32,11 +32,15 @@ python main.py sync <name> [-p] [--threads N] [--format FMT] [--cookies-from-bro
 
 **What it does:**
 
-1. Calls `bootstrap` with `sync_delete=True` — adds new tracks from the CSV, removes stale ones from the database, and physically deletes their files from disk.
-2. Performs **instant in-memory hardlink deduplication** — checks if a pending track is already completed elsewhere in the library. If found, it creates a hardlink instead of downloading it, saving massive disk space and downloading in under a microsecond!
+1. Calls `bootstrap` with `sync_delete=True` — adds new tracks from the CSV and removes stale rows. Physical deletion is guarded so shared canonical paths are preserved when still referenced.
+2. For playlists, runs **reference-only deduplication** — if a track is already completed elsewhere, it reuses the canonical artist file path (no duplicate playlist audio path). For artists, normal local-path checks still apply.
 3. Downloads any remaining tracks with `status != 'completed'` concurrently using `yt-dlp`.
 4. Embeds iTunes metadata and synced lyrics after each download (album-first when `tracks.album` is set from CSV).
-5. Cleans up artefacts from the collection folder.
+5. Cleans up artefacts from the collection folder. Playlist sync also exports `<playlist>.m3u` and `<playlist>.missing.csv`.
+
+**Downloader edge-case behavior:**
+- For punctuation-only titles (e.g. `!!!!!!!`), if the first YouTube search returns no items, sync retries once with album context (`<artist> <album> intro`).
+- `No download needed` can still appear even when the exact query title file is not present; this indicates canonical-file reuse from dedup (same track resolved under canonical naming).
 
 **Exit codes:** `0` on success, `1` on any failure.
 
@@ -69,7 +73,7 @@ python main.py bootstrap <name> [-p] [--no-sync-delete]
 | `-p`, `--playlist` | off | Target a playlist instead of an artist |
 | `--no-sync-delete` | off | If set, only upserts — never removes tracks or deletes files missing from the tracklist |
 
-**Default behaviour (sync mode):** Tracks in the DB but absent from the current CSV/TXT are deleted from the database and their physical `.m4a` and `.lrc` files are deleted from disk. This mirrors what `sync` does before downloading.
+**Default behaviour (sync mode):** Tracks in the DB but absent from the current CSV/TXT are deleted from the database. File deletion is shared-reference aware and skips paths still referenced by other rows.
 
 **With `--no-sync-delete`:** Only adds and updates — safe for incremental seeding when you don't want to clean up old entries or delete files.
 
@@ -157,7 +161,7 @@ python main.py remove "Sabrina Carpenter" --all
 
 ## `delete` — Delete tracks from database AND disk (destructive)
 
-Removes track records from the SQLite database **and** physically deletes their `.m4a` audio files and sidecar `.lrc` lyrics files from disk.
+Removes track records from the SQLite database and attempts to physically delete their `.m4a`/`.lrc` files.
 
 ```
 python main.py delete <name> [-p] (--track TITLE | --failed | --all)
@@ -184,6 +188,10 @@ python main.py delete "Sabrina Carpenter" --failed
 # Wipe all tracks for an artist from DB and disk
 python main.py delete "Sabrina Carpenter" --all
 ```
+
+**Safety guards:**
+- Shared-reference protection: if another DB row still references a `file_path`, that file is not deleted.
+- Playlist mode restricts physical deletion to files inside `playlist/<name>/`.
 
 ---
 
@@ -221,7 +229,7 @@ music-manager repair-paths <name> [-p] [--dry-run]
 
 **Notes:**
 
-- Only affects files inside the collection directory (playlist hardlinks are repaired separately).
+- Only renames files inside the target collection directory. In reference-only playlists, canonical artist files are not renamed from playlist repair.
 - Uses album from the DB when available for metadata lookup.
 
 **Examples:**
@@ -290,3 +298,41 @@ music-manager re-embed "Chill Hits" -p --all
 | File missing, need YouTube download | `sync` |
 | File exists, tags missing or wrong | `re-embed` |
 | File exists, wrong filename only | `repair-paths` |
+
+---
+
+## `export-m3u` — Export playlist references
+
+Exports a playlist as `<playlist>/<playlist>.m3u` using canonical file paths from DB and writes `<playlist>/<playlist>.missing.csv` for unresolved tracks.
+
+```bash
+music-manager export-m3u <playlist-name> [--fail-on-missing]
+```
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `playlist-name` | required | Playlist collection name |
+| `--fail-on-missing` | off | Exit non-zero when unresolved tracks exist |
+
+**Notes:**
+- M3U includes only existing files.
+- Missing CSV includes unresolved rows (`query`, `status`, reason).
+
+---
+
+## `cleanup-playlist-links` — Remove legacy playlist audio files
+
+Deletes `.m4a`/`.lrc` files inside a playlist folder after migrating to reference-only playlists.
+
+```bash
+music-manager cleanup-playlist-links <playlist-name> [--dry-run]
+```
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `playlist-name` | required | Playlist collection name |
+| `--dry-run` | off | Preview counts without deleting files |
+
+**Safety:**
+- Validates completed playlist rows point to existing canonical files before deletion.
+- Removes files only from `playlist/<name>/` (never from artist folders).

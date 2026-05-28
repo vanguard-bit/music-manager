@@ -17,7 +17,7 @@ Commands are shown as `music-manager …` (installed via `pip install -e .`). Yo
 7. [Using the interactive TUI](#7-using-the-interactive-tui)
 8. [Cookies and rate limits](#8-cookies-and-rate-limits)
 9. [Resetting an artist](#9-resetting-an-artist)
-10. [Syncing playlists and space-saving hardlinks](#10-syncing-playlists-and-space-saving-hardlinks)
+10. [Syncing playlists (reference-only mode + M3U)](#10-syncing-playlists-reference-only-mode--m3u)
 11. [Re-embedding metadata on existing files](#11-re-embedding-metadata-on-existing-files)
 12. [Repairing file paths after embed](#12-repairing-file-paths-after-embed)
 13. [Album-aware metadata (Spotify CSV)](#13-album-aware-metadata-spotify-csv)
@@ -191,7 +191,7 @@ A track ends up as `failed` when yt-dlp exits non-zero or metadata embedding fai
 |-------|-----|
 | YouTube rate limit | Add `--cookies-from-browser firefox` |
 | yt-dlp outdated | `pip install -U yt-dlp` |
-| No search result | Track title is too ambiguous — edit `tracks.txt` to be more specific |
+| No search result | Track title is too ambiguous. For punctuation-only titles (e.g. `!!!!!!!`), downloader auto-retries with album context; if it still fails, make the tracklist title/query more specific |
 | Metadata API failure | Transient iTunes/LRCLIB error — retry with `re-embed` if file exists, else `sync` |
 | Embed failed, file on disk | `music-manager re-embed "Artist" --track "Title"` |
 | Wrong artist in tags (folder typo) | Fix folder/DB name, then `re-embed --all` |
@@ -211,6 +211,14 @@ music-manager re-embed "Sabrina Carpenter" --track "Problem Track"
 music-manager delete "Sabrina Carpenter" --failed
 music-manager sync "Sabrina Carpenter" --cookies-from-browser firefox
 ```
+
+**About `No download needed` logs:**
+
+When sync prints:
+
+`No download needed: found existing canonical file 'X.m4a' for Artist - Title`
+
+it means dedup found a valid completed audio file already on disk and reused it. The canonical filename can differ from your raw query title (for example store-normalized title variants), so this message is expected in reference/dedup flows.
 
 ---
 
@@ -280,9 +288,9 @@ python main.py sync "Sabrina Carpenter"
 
 ---
 
-## 10. Syncing playlists and space-saving hardlinks
+## 10. Syncing playlists (reference-only mode + M3U)
 
-**Goal:** Download a custom Spotify playlist and save local disk space by link-sharing audio files already stored in your regular artist library.
+**Goal:** Download/manage a custom Spotify playlist without duplicate paths in Navidrome/Symphonium.
 
 ### Step 1: Set up the playlist tracklist
 
@@ -303,17 +311,20 @@ python main.py bootstrap "Chill Hits" --playlist
 
 This seeds the playlist track list into the SQLite database isolated from other regular artists.
 
-### Step 3: Trigger the sync with instant deduplication
+### Step 3: Trigger sync (reference-only)
 
 ```bash
 python main.py sync "Chill Hits" --playlist
 ```
 
-When you trigger the sync command on a playlist:
-1. **Deduplication Lookup:** Music Manager checks if a track in the playlist is already marked as completed anywhere else in the database (e.g. under `artist/Sabrina Carpenter/Espresso.m4a`).
-2. **Instant Hardlinking:** If a physical match is found, Music Manager creates a **hardlink** from `artist/Sabrina Carpenter/Espresso.m4a` to `playlist/Chill Hits/Espresso.m4a` (it links the sidecar `.lrc` file as well!).
-3. **Zero Disk Space:** Hardlinks share the exact same sectors on disk, taking **zero additional disk space**! If you edit/delete one copy, the other remains perfectly intact.
-4. **Fast Downloads:** Any songs already in your library are linked instantly in under a microsecond, bypassing `yt-dlp` completely. Music Manager will only download the remaining tracks that are completely new to your library!
+When you trigger playlist sync:
+1. **Deduplication Lookup:** Music Manager checks full `Artist - Title` query in completed cache.
+2. **Reference Reuse:** If a canonical file already exists, playlist rows point to that artist file path directly (no playlist `.m4a` copy/hardlink).
+3. **New Track Download:** If missing, track is downloaded once into canonical artist storage (`artist/<Primary Artist>/...`), then playlist row points there.
+4. **Auto M3U Export:** Sync exports `<playlist>/<playlist>.m3u` and `<playlist>/<playlist>.missing.csv` for unresolved tracks.
+5. **Playlist Folder Contract:** Playlist folders keep control files (`tracks.txt`/`playlist.csv`/`.m3u`); they should not contain audio in reference mode.
+
+**Stale/Deprecated:** Old hardlink-based playlist audio copies under `playlist/<name>/*.m4a` are legacy behavior. Use `cleanup-playlist-links` to remove old playlist-local audio after migration.
 
 ---
 
@@ -340,8 +351,9 @@ music-manager re-embed "Lana Del Rey" --all --dry-run
 | Step | Behavior |
 |------|----------|
 | Selection | `--all` or substring match on title/query |
-| Lookup | iTunes via album from DB when set, else per-track search |
+| Lookup | iTunes via album from DB when set, else per-track search (primary artist for joint names) |
 | Artist | Taken from `Artist - Title` in the query, **not** the folder name |
+| No iTunes match | Embeds CSV/tracklist artist + album; marks completed (no Apple artwork) |
 | Artwork | 1200×1200 JPEG, downloaded once per album and reused |
 | Lyrics | LRCLIB synced lyrics + sidecar `.lrc` |
 | DB | `completed` + `file_path` on success; `failed` + reason on error |
@@ -369,7 +381,7 @@ music-manager repair-paths "Lana Del Rey"
 music-manager repair-paths "Lana Del Rey" --dry-run   # preview
 ```
 
-Only **completed** tracks are processed. Files are renamed inside the collection folder; playlist hardlinks are not moved (repair the playlist collection separately if needed).
+Only **completed** tracks are processed. Files are renamed inside the collection folder. In reference-only playlists, canonical artist files are not moved by playlist repair.
 
 ---
 
@@ -400,7 +412,13 @@ To ensure perfect grouping in apps like Navidrome and Symphonium, the resolver a
    If you expect a full album (e.g. `album="Blue Banisters"`), but the iTunes search returns a pre-release single (e.g. `Blue Banisters - Single`), the resolver automatically detects and isolates the single/EP/remix release. It skips the single and forces a song-first lookup to find the actual full album release instead.
 3. **Featuring/Collaborator Suffix Stripping**:
    If your tracklist query has different collaborator suffixes (e.g. `Lust For Life (with The Weeknd)` vs iTunes' `Lust for Life (feat. The Weeknd)`), the system automatically strips featuring/with phrases during matching. This enables perfect title matching and tag resolution.
-4. **Bootstrapping Path Collision Prevention & Self-Healing**:
+4. **Joint-artist CSV names**:
+   Spotify exports like `Lana Del Rey, A$AP Rocky` use only the **first** artist for iTunes search, album walks, and quality checks. Album-scoped lookup (`Album Name` column) still resolves feats on major releases.
+5. **No-store / mixtape fallback**:
+   When iTunes has no catalog entry, embed falls back to **tracklist artist and album** from the CSV (stored in `tracks.album`). Tags are written and LRCLIB lyrics are fetched when available; no Apple artwork.
+6. **Soundtrack / long Spotify titles**:
+   Titles like `Once Upon a Dream - From "Maleficent" / Pop Version` normalize to the store title `Once Upon a Dream` for matching.
+7. **Bootstrapping Path Collision Prevention & Self-Healing**:
    To prevent multiple tracks in the database from mapping to the same physical file on disk (which previously caused tag-embedding collisions), the bootstrapper enforces a strict **1-to-1 track-to-file path constraint**. Any existing duplicate mappings are automatically self-healed, downgraded to `pending`, and downloaded to separate files on the next `sync` run.
 
 ### Navidrome & Symphonium Naming Compliance

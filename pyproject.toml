@@ -34,9 +34,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+spotify-browser = [
+    "pyotp>=2.9",
+    "requests>=2.31",
+]
 dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
+    "pyotp>=2.9",
+    "requests>=2.31",
 ]
 
 [project.scripts]

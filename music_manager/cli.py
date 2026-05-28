@@ -37,6 +37,23 @@ def print_tracklist_duplicates(duplicates, raw_count=None, unique_count=None):
         console.print()
 
 
+def _auto_export_playlist_m3u(playlist_name, reason):
+    """Best-effort playlist export after mutating --playlist operations."""
+    from music_manager.database import export_playlist_m3u
+
+    try:
+        result = export_playlist_m3u(playlist_name, fail_on_missing=False)
+    except Exception as exc:
+        console.print(f"[yellow]⚠ Auto M3U export failed after {reason}: {exc}[/yellow]")
+        return
+
+    console.print(
+        f"[dim]Auto-exported M3U after {reason}: "
+        f"{result['exported']}/{result['total']} entries, "
+        f"{result['missing']} unresolved.[/dim]"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Subcommand handlers
 # ---------------------------------------------------------------------------
@@ -74,7 +91,7 @@ def cmd_sync(args):
 
 def cmd_bootstrap(args):
     """Seed the database from tracklist without downloading."""
-    from music_manager.database import bootstrap_collection
+    from music_manager.database import bootstrap_collection, CollectionNameConflictError
 
     artist = args.artist
     sync_delete = not getattr(args, "no_sync_delete", False)
@@ -93,21 +110,40 @@ def cmd_bootstrap(args):
         )
         console.print(f"[bold green]✓ Bootstrap complete for '{artist}'.[/bold green]  "
                       f"[dim]{upserted} tracks upserted, {removed} removed.[/dim]")
+        if is_playlist:
+            _auto_export_playlist_m3u(artist, "bootstrap")
+    except CollectionNameConflictError as exc:
+        console.print(f"[bold red]✗ Bootstrap failed:[/bold red] {exc}")
+        sys.exit(1)
     except Exception as exc:
         console.print(f"[bold red]✗ Bootstrap failed:[/bold red] {exc}")
         sys.exit(1)
 
 
-def _delete_files(file_paths: list[str | None]) -> tuple[int, int]:
+def _delete_files(file_paths: list[str | None], restrict_to_dir=None) -> tuple[int, int, int]:
     """Delete .m4a files and their sidecar .lrc files from disk.
 
-    Returns (audio_deleted, lrc_deleted) counts.
+    Returns (audio_deleted, lrc_deleted, skipped_shared) counts.
     """
     import os
+    from music_manager.database import count_tracks_by_file_path
     audio_deleted = 0
     lrc_deleted = 0
+    skipped_shared = 0
     for fp in file_paths:
         if not fp:
+            continue
+        if restrict_to_dir:
+            try:
+                if os.path.commonpath(
+                    [os.path.abspath(fp), os.path.abspath(restrict_to_dir)]
+                ) != os.path.abspath(restrict_to_dir):
+                    continue
+            except Exception:
+                continue
+        # If another DB row still references this path, keep the physical file.
+        if count_tracks_by_file_path(fp) > 0:
+            skipped_shared += 1
             continue
         if os.path.exists(fp):
             os.remove(fp)
@@ -116,7 +152,7 @@ def _delete_files(file_paths: list[str | None]) -> tuple[int, int]:
         if os.path.exists(lrc):
             os.remove(lrc)
             lrc_deleted += 1
-    return audio_deleted, lrc_deleted
+    return audio_deleted, lrc_deleted, skipped_shared
 
 
 def _perform_db_removal(artist, is_playlist, failed=False, all_tracks=False, track_query=None):
@@ -205,6 +241,8 @@ def cmd_remove(args):
         f"[bold green]✓ Removed {count} track(s) for {coll_type} '{artist}' from the database.[/bold green]  "
         f"[dim]Files on disk are untouched.[/dim]"
     )
+    if is_playlist:
+        _auto_export_playlist_m3u(artist, "remove")
 
 
 def cmd_delete(args):
@@ -228,11 +266,115 @@ def cmd_delete(args):
         console.print(f"[yellow]No tracks matching '{args.track}' found for {coll_type} '{artist}'.[/yellow]")
         return
 
-    audio_del, lrc_del = _delete_files(file_paths)
+    restrict_to_dir = None
+    if is_playlist:
+        from music_manager.database import get_collection_dir
+        restrict_to_dir = get_collection_dir(artist, is_playlist=True)
+    audio_del, lrc_del, skipped_shared = _delete_files(file_paths, restrict_to_dir=restrict_to_dir)
     console.print(
         f"[bold green]✓ Deleted {count} track(s) for {coll_type} '{artist}' from the database and disk.[/bold green]  "
         f"[dim]{audio_del} audio, {lrc_del} .lrc deleted.[/dim]"
     )
+    if skipped_shared:
+        console.print(
+            f"[yellow]⚠ Skipped deleting {skipped_shared} file(s) still referenced by other DB rows.[/yellow]"
+        )
+    if is_playlist:
+        _auto_export_playlist_m3u(artist, "delete")
+
+
+def cmd_export_m3u(args):
+    """Export a playlist to M3U and unresolved track report."""
+    from music_manager.database import export_playlist_m3u
+
+    name = args.artist
+    console.print(f"\n[bold cyan]Exporting M3U[/bold cyan] for playlist: [bold]{name}[/bold]\n")
+    try:
+        result = export_playlist_m3u(name, fail_on_missing=args.fail_on_missing)
+    except (LookupError, FileNotFoundError, RuntimeError) as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        if isinstance(exc, RuntimeError):
+            sys.exit(1)
+        return
+
+    console.print(
+        f"[bold green]✓ Export complete.[/bold green] "
+        f"[dim]{result['exported']}/{result['total']} entries in M3U, "
+        f"{result['missing']} unresolved.[/dim]"
+    )
+    console.print(f"[dim]M3U:[/dim] {result['m3u_path']}")
+    console.print(f"[dim]Missing report:[/dim] {result['missing_csv_path']}")
+
+
+def cmd_cleanup_playlist_links(args):
+    """Delete legacy playlist-local audio files after reference-only migration."""
+    from music_manager.database import cleanup_playlist_links
+
+    name = args.artist
+    mode = "dry run" if args.dry_run else "apply"
+    console.print(f"\n[bold cyan]Cleaning playlist links[/bold cyan] ({mode}) for [bold]{name}[/bold]\n")
+    try:
+        result = cleanup_playlist_links(name, dry_run=args.dry_run)
+    except (LookupError, FileNotFoundError, RuntimeError) as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        if isinstance(exc, RuntimeError):
+            sys.exit(1)
+        return
+
+    suffix = " (no changes written)" if args.dry_run else ""
+    console.print(
+        f"[bold green]✓ Cleanup complete[/bold green]{suffix}. "
+        f"[dim]{result['removed_audio']} audio and {result['removed_lrc']} .lrc removed.[/dim]"
+    )
+    if not args.dry_run:
+        _auto_export_playlist_m3u(name, "cleanup-playlist-links")
+
+
+def cmd_pull_playlist(args):
+    """Pull Spotify playlist → playlist.csv (optional source; see docs/contracts)."""
+    from music_manager.playlist_pull import pull_spotify_browser
+
+    name = args.name
+    console.print(
+        f"\n[bold cyan]Pulling playlist[/bold cyan] [bold]{name}[/bold] "
+        f"(Spotify browser: {args.browser})…\n"
+    )
+    try:
+        result = pull_spotify_browser(
+            name,
+            args.url,
+            args.browser,
+            require_album=args.require_album,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]✗ Pull failed:[/bold red] {exc}")
+        sys.exit(1)
+
+    console.print(
+        f"[bold green]✓ Wrote {len(result.entries)} tracks[/bold green] "
+        f"via [dim]{result.source}[/dim] → [dim]{result.csv_path}[/dim]"
+    )
+    if result.missing_albums:
+        console.print(
+            f"[yellow]⚠ {result.missing_albums} track(s) have no album "
+            f"(weaker iTunes grouping). Use --require-album to fail instead.[/yellow]"
+        )
+
+    if args.bootstrap or args.sync:
+        boot_args = argparse.Namespace(
+            artist=name, playlist=True, no_sync_delete=False
+        )
+        cmd_bootstrap(boot_args)
+    if args.sync:
+        sync_args = argparse.Namespace(
+            artist=name,
+            playlist=True,
+            threads=args.threads,
+            format=args.format,
+            cookies_from_browser=args.cookies_from_browser,
+            no_sync_delete=False,
+        )
+        cmd_sync(sync_args)
 
 
 def cmd_status(args):
@@ -399,6 +541,8 @@ def cmd_repair_paths(args):
         f"[dim]{result['renamed']} renamed, {result['db_updated']} DB paths updated, "
         f"{result['unchanged']} unchanged, {result['skipped']} skipped.[/dim]"
     )
+    if is_playlist and not args.dry_run:
+        _auto_export_playlist_m3u(artist, "repair-paths")
 
 
 def cmd_reembed(args):
@@ -497,6 +641,8 @@ def cmd_reembed(args):
         f"[dim]{result['embedded']}/{result['selected']} embedded, "
         f"{len(result['failed'])} failed.[/dim]"
     )
+    if is_playlist and not args.dry_run:
+        _auto_export_playlist_m3u(artist, "re-embed")
     if result["failed"] and not args.dry_run:
         sys.exit(1)
 
@@ -731,6 +877,61 @@ def build_parser():
                            help="Concurrent embed workers (default: 3). Use 1 for sequential.")
 
     p_reembed.set_defaults(func=cmd_reembed)
+
+    # export-m3u
+    p_export = subparsers.add_parser(
+        "export-m3u",
+        help="Export a playlist to .m3u and unresolved track report.",
+    )
+    p_export.add_argument("artist", help="Playlist name.").completer = artist_completer
+    p_export.add_argument(
+        "--fail-on-missing",
+        action="store_true",
+        help="Exit non-zero if unresolved tracks exist.",
+    )
+    p_export.set_defaults(func=cmd_export_m3u)
+
+    # cleanup-playlist-links
+    p_cleanup = subparsers.add_parser(
+        "cleanup-playlist-links",
+        help="Remove playlist-local audio files after migrating to reference-only playlists.",
+    )
+    p_cleanup.add_argument("artist", help="Playlist name.").completer = artist_completer
+    p_cleanup.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview deletions without writing changes.",
+    )
+    p_cleanup.set_defaults(func=cmd_cleanup_playlist_links)
+
+    # pull-playlist (optional Spotify source → contract CSV)
+    p_pull = subparsers.add_parser(
+        "pull-playlist",
+        help="Pull Spotify playlist into playlist/<name>/playlist.csv (optional module).",
+    )
+    p_pull.add_argument("name", help="Local playlist collection name.").completer = artist_completer
+    p_pull.add_argument("--url", required=True, metavar="SPOTIFY_URL",
+                        help="Spotify playlist URL or ID.")
+    p_pull.add_argument(
+        "--browser", required=True, metavar="BROWSER",
+        help="Browser logged into Spotify (firefox, chrome, …).",
+    ).completer = argcomplete.completers.ChoicesCompleter(
+        ["chrome", "firefox", "brave", "edge", "opera", "vivaldi", "chromium"]
+    )
+    p_pull.add_argument(
+        "--require-album",
+        action="store_true",
+        help="Fail if any track lacks album (do not silently accept embed fallback).",
+    )
+    p_pull.add_argument("--bootstrap", action="store_true",
+                        help="Run bootstrap after writing playlist.csv.")
+    p_pull.add_argument("--sync", action="store_true",
+                        help="Run bootstrap then sync after writing playlist.csv.")
+    p_pull.add_argument("--threads", type=int, default=3, metavar="N")
+    p_pull.add_argument("--format", default="m4a", metavar="FMT")
+    p_pull.add_argument("--cookies-from-browser", metavar="BROWSER",
+                        help="Browser cookies for --sync only.")
+    p_pull.set_defaults(func=cmd_pull_playlist)
 
     return parser
 

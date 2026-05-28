@@ -1,6 +1,12 @@
 .env
+.worktrees/
+.spotify_token.json
 env/
 __pycache__/
 .pytest_cache/
 *.db
 *.zip
+music_manager.egg-info/
+outputs/
+songs/
+navidrome_*.csv

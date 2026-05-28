@@ -37,12 +37,16 @@ class TestBuildParser:
     def test_all_subcommands_recognized(self):
         from music_manager.cli import build_parser
         p = build_parser()
-        for cmd in ("sync", "bootstrap", "status", "list", "repair-paths", "re-embed"):
+        for cmd in ("sync", "bootstrap", "status", "list", "repair-paths", "re-embed", "export-m3u", "cleanup-playlist-links"):
             extra = ["ArtistName"]
             if cmd == "list":
                 extra = []
             elif cmd == "re-embed":
                 extra = ["ArtistName", "--all"]
+            elif cmd == "export-m3u":
+                extra = ["PlaylistName"]
+            elif cmd == "cleanup-playlist-links":
+                extra = ["PlaylistName", "--dry-run"]
             args = p.parse_args([cmd] + extra)
             assert args.command == cmd
 
@@ -495,6 +499,48 @@ class TestCmdRemoveAndDelete:
         # Verify "Keep" file remains, but "Remove" file is deleted!
         assert song1_m4a.exists()
         assert not song2_m4a.exists()
+
+    def test_delete_artist_track_keeps_file_when_playlist_still_references(self, tmp_path, monkeypatch):
+        _init_test_db(tmp_path / "music_manager.db", monkeypatch)
+        import music_manager.database as db_mod
+
+        artist_file = tmp_path / "shared" / "Blue Banisters.m4a"
+        artist_file.parent.mkdir(parents=True, exist_ok=True)
+        artist_file.write_text("audio")
+
+        with db_mod.get_db_connection() as conn:
+            with conn:
+                artist_id = db_mod.get_or_create_collection(conn, "Lana Del Rey", is_playlist=False)
+                playlist_id = db_mod.get_or_create_collection(conn, "current", is_playlist=True)
+                db_mod.upsert_track(
+                    conn, artist_id, None, "Lana Del Rey - Blue Banisters", "Blue Banisters",
+                    "completed", file_path=str(artist_file)
+                )
+                db_mod.upsert_track(
+                    conn, playlist_id, None, "Lana Del Rey - Blue Banisters", "Blue Banisters",
+                    "completed", file_path=str(artist_file)
+                )
+
+        from music_manager.cli import build_parser, cmd_delete
+        args = build_parser().parse_args(["delete", "Lana Del Rey", "--track", "Blue Banisters"])
+        cmd_delete(args)
+
+        # Artist row removed; playlist row still present.
+        with db_mod.get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT COUNT(*) AS n FROM tracks t JOIN artists a ON t.artist_id=a.id "
+                "WHERE a.name='Lana Del Rey' AND a.is_playlist=0"
+            )
+            assert cursor.fetchone()["n"] == 0
+            cursor.execute(
+                "SELECT COUNT(*) AS n FROM tracks t JOIN artists a ON t.artist_id=a.id "
+                "WHERE a.name='current' AND a.is_playlist=1"
+            )
+            assert cursor.fetchone()["n"] == 1
+
+        # Shared canonical file is kept because playlist still references it.
+        assert artist_file.exists()
 
 
 class TestCmdReembed:

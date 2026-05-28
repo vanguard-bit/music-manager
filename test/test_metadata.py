@@ -12,6 +12,9 @@ from music_manager.metadata import (
     is_censorship_masked,
     passes_match_quality,
     artists_match,
+    primary_artist,
+    clean_title_for_comparison,
+    is_valid_substring_match,
     clear_metadata_caches,
 )
 
@@ -668,6 +671,48 @@ def test_embed_m4a_metadata_uses_collection_release_date(tmp_path):
     mock_audio.__setitem__.assert_any_call("\xa9day", ["2017"])
 
 
+def test_embed_m4a_metadata_prefers_sibling_album_year_when_outlier(tmp_path):
+    album_peer = tmp_path / "peer.m4a"
+    album_peer.write_bytes(b"\x00" * 64)
+    target = tmp_path / "target.m4a"
+    target.write_bytes(b"\x00" * 64)
+
+    # Prepare a real MP4 peer tag snapshot through mocked MP4 object for deterministic unit behavior.
+    peer_audio = MagicMock()
+    peer_audio.get.side_effect = lambda key, default=None: {
+        "\xa9alb": ["Norman Fucking Rockwell!"],
+        "\xa9day": ["2019"],
+    }.get(key, default if default is not None else [""])
+
+    target_audio = MagicMock()
+
+    def fake_mp4(path):
+        if str(path).endswith("peer.m4a"):
+            return peer_audio
+        return target_audio
+
+    itunes_result = {
+        "trackName": "Norman fucking Rockwell",
+        "artistName": "Lana Del Rey",
+        "collectionName": "Norman Fucking Rockwell!",
+        "releaseDate": "2020-01-01T00:00:00Z",
+        "trackNumber": 1,
+        "trackCount": 14,
+        "discNumber": 1,
+        "discCount": 1,
+        "trackExplicitness": "notExplicit",
+    }
+
+    with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result), \
+         patch("music_manager.metadata.fetch_synced_lyrics", return_value=None), \
+         patch("music_manager.metadata.fetch_cover_for_match", return_value=None), \
+         patch("music_manager.metadata.MP4", side_effect=fake_mp4):
+        success, _ = embed_m4a_metadata(str(target), "Lana Del Rey", "Norman fucking Rockwell")
+
+    assert success is True
+    target_audio.__setitem__.assert_any_call("\xa9day", ["2019"])
+
+
 def test_clean_title_for_comparison():
     from music_manager.metadata import clean_title_for_comparison
     # Strip remasters and years
@@ -717,4 +762,106 @@ def test_search_itunes_substring_safety():
             # "Say Yes To Heaven" (original) should NOT match "Say Yes To Heaven - Dot Major Remix"
             res3 = search_itunes("Lana Del Rey", "Say Yes To Heaven - Dot Major Remix")
             assert res3 is None
+
+
+def test_primary_artist():
+    assert primary_artist("Lana Del Rey, A$AP Rocky") == "Lana Del Rey"
+    assert primary_artist("Lana Del Rey") == "Lana Del Rey"
+    assert primary_artist("") == ""
+
+
+def test_clean_title_strips_soundtrack_qualifiers():
+    long_title = 'Once Upon a Dream - From "Maleficent" / Pop Version'
+    short_title = "Once Upon a Dream"
+    assert clean_title_for_comparison(long_title) == clean_title_for_comparison(short_title)
+
+
+def test_is_valid_substring_match_reverse_soundtrack_title():
+    long_title = 'Once Upon a Dream - From "Maleficent" / Pop Version'
+    short_title = "Once Upon a Dream"
+    assert is_valid_substring_match(long_title, short_title) is True
+    assert is_valid_substring_match(short_title, long_title) is True
+
+
+def test_search_itunes_joint_artist_uses_primary_for_quality_gate():
+    search_itunes.cache_clear()
+    with patch("music_manager.metadata.fetch_json") as mock_fetch:
+        mock_fetch.return_value = {
+            "results": [{
+                "trackName": "Summer Bummer",
+                "artistName": "Lana Del Rey",
+                "collectionName": "Lust for Life",
+            }]
+        }
+        with patch("music_manager.metadata._get_artist_collection_ids", return_value=()):
+            result = search_itunes(
+                "Lana Del Rey, A$AP Rocky, Playboi Carti",
+                "Summer Bummer",
+            )
+    assert result is not None
+    assert result["trackName"] == "Summer Bummer"
+
+
+def test_censored_fallback_uses_primary_artist_for_album_walk():
+    from music_manager.metadata import _resolve_censored_track_fallback
+
+    with patch("music_manager.metadata._get_artist_collection_ids") as mock_collections:
+        mock_collections.return_value = ()
+        _resolve_censored_track_fallback("Lana Del Rey, A$AP Rocky", "Groupie Love")
+    mock_collections.assert_called_once_with("Lana Del Rey")
+
+
+def test_embed_m4a_metadata_tracklist_fallback(tmp_path):
+    audio_path = tmp_path / "download.m4a"
+    audio_path.write_bytes(b"\x00" * 64)
+
+    with patch("music_manager.metadata.resolve_itunes_metadata", return_value=None), \
+         patch("music_manager.metadata.fetch_synced_lyrics", return_value=None), \
+         patch("music_manager.metadata.MP4") as mock_mp4:
+        mock_audio = MagicMock()
+        mock_mp4.return_value = mock_audio
+
+        success, final_path = embed_m4a_metadata(
+            str(audio_path),
+            "French Montana, Snoop Dogg, Wiz Khalifa, Lana Del Rey",
+            "All For You",
+            album="Coke Boys 4",
+        )
+
+    assert success is True
+    assert final_path == str(tmp_path / "All For You.m4a")
+    tag_calls = {call[0][0]: call[0][1] for call in mock_audio.__setitem__.call_args_list}
+    assert tag_calls["\xa9nam"] == ["All For You"]
+    assert tag_calls["\xa9ART"] == ["French Montana"]
+    assert tag_calls["\xa9alb"] == ["Coke Boys 4"]
+
+
+def test_embed_m4a_metadata_no_fallback_without_tracklist_hints(tmp_path):
+    audio_path = tmp_path / "download.m4a"
+    audio_path.write_bytes(b"\x00" * 64)
+
+    with patch("music_manager.metadata.resolve_itunes_metadata", return_value=None):
+        success, final_path = embed_m4a_metadata(str(audio_path), "", "All For You", album=None)
+
+    assert success is False
+    assert final_path == str(audio_path)
+
+
+def test_search_itunes_matches_soundtrack_long_tracklist_title():
+    search_itunes.cache_clear()
+    with patch("music_manager.metadata.fetch_json") as mock_fetch:
+        mock_fetch.return_value = {
+            "results": [{
+                "trackName": "Once Upon a Dream",
+                "artistName": "Lana Del Rey",
+                "collectionName": "Once Upon a Dream - Single",
+            }]
+        }
+        with patch("music_manager.metadata._get_artist_collection_ids", return_value=()):
+            result = search_itunes(
+                "Lana Del Rey",
+                'Once Upon a Dream - From "Maleficent" / Pop Version',
+            )
+    assert result is not None
+    assert result["trackName"] == "Once Upon a Dream"
 

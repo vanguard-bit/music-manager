@@ -182,11 +182,119 @@ def test_download_failures_recorded_in_db(mock_env):
             assert "Download failed" in row["failure_reason"]
 
 
-def test_downloader_hardlinks_duplicates(mock_env):
+def test_punctuation_only_title_retries_with_album_context(mock_env):
+    music_dir = mock_env["music_dir"]
+    artist_dir = music_dir / "artist" / "Billie Eilish"
+    artist_dir.mkdir(parents=True, exist_ok=True)
+    (artist_dir / "playlist.csv").write_text(
+        "Track Name,Artist Name(s),Album Name\n"
+        "\"!!!!!!!\",Billie Eilish,\"WHEN WE ALL FALL ASLEEP, WHERE DO WE GO?\"\n"
+    )
+
+    calls = []
+
+    def side_effect_subprocess(cmd, *args, **kwargs):
+        calls.append(cmd[-1])
+        proc = MagicMock()
+        if len(calls) == 1:
+            proc.returncode = 1
+            proc.stdout = "query page 1: Downloading API JSON\nDownloading 0 items"
+            proc.stderr = ""
+        else:
+            for i, arg in enumerate(cmd):
+                if arg == "--output":
+                    out_path = cmd[i + 1].replace(".%(ext)s", ".m4a")
+                    with open(out_path, "wb") as f:
+                        f.write(b"intro_audio")
+                    break
+            proc.returncode = 0
+            proc.stdout = "Success"
+            proc.stderr = ""
+        return proc
+
+    with patch("subprocess.run", side_effect=side_effect_subprocess):
+        from music_manager.downloader import run_yt_download
+        success = run_yt_download("Billie Eilish")
+        assert success is True
+
+    assert len(calls) == 2
+    assert "ytsearch1:Billie Eilish - !!!!!!!" in calls[0]
+    assert "ytsearch1:Billie Eilish WHEN WE ALL FALL ASLEEP, WHERE DO WE GO? intro" in calls[1]
+
+
+def test_downloader_does_not_hardlink_same_title_different_artist(mock_env):
+    """Title-only collisions (e.g. two artists' 'The Greatest') must not hardlink."""
+    music_dir = mock_env["music_dir"]
+
+    billie_dir = music_dir / "artist" / "Billie Eilish"
+    billie_dir.mkdir(parents=True, exist_ok=True)
+    billie_audio = billie_dir / "The Greatest.m4a"
+    billie_audio.write_bytes(b"billie_audio")
+
+    lana_dir = music_dir / "artist" / "Lana Del Rey"
+    lana_dir.mkdir(parents=True, exist_ok=True)
+    (lana_dir / "tracks.txt").write_text("Lana Del Rey - The Greatest\n")
+
+    from music_manager.database import get_db_connection, bootstrap_collection
+
+    bootstrap_collection("Billie Eilish", is_playlist=False)
+    with get_db_connection() as conn:
+        with conn:
+            conn.execute(
+                "UPDATE tracks SET status = 'completed', file_path = ?, title = 'The Greatest' "
+                "WHERE query = ?",
+                (str(billie_audio), "Billie Eilish - The Greatest"),
+            )
+
+    bootstrap_collection("Lana Del Rey", is_playlist=False)
+
+    def side_effect_subprocess(cmd, *args, **kwargs):
+        for i, arg in enumerate(cmd):
+            if arg == "--output":
+                out_path = cmd[i + 1].replace(".%(ext)s", ".m4a")
+                with open(out_path, "wb") as f:
+                    f.write(b"lana_audio")
+                break
+        proc = MagicMock()
+        proc.returncode = 0
+        return proc
+
+    with patch("subprocess.run", side_effect=side_effect_subprocess) as mock_run, \
+         patch("music_manager.downloader.resolve_itunes_metadata", return_value=None), \
+         patch("music_manager.downloader.embed_m4a_metadata", return_value=(True, str(lana_dir / "The Greatest.m4a"))):
+        from music_manager.downloader import run_yt_download
+
+        run_yt_download("Lana Del Rey", is_playlist=False)
+        assert mock_run.call_count == 1
+
+    lana_audio = lana_dir / "The Greatest.m4a"
+    assert lana_audio.exists()
+    assert lana_audio.read_bytes() == b"lana_audio"
+    assert os.stat(lana_audio).st_ino != os.stat(billie_audio).st_ino
+
+
+def test_deduplicate_by_hardlink_requires_full_query():
+    from music_manager.downloader import deduplicate_by_hardlink, hardlink_cache_key
+
+    assert hardlink_cache_key("Lana Del Rey - The Greatest") == "lana del rey - the greatest"
+    assert hardlink_cache_key(artist="Lana Del Rey", title="The Greatest") == "lana del rey - the greatest"
+    assert hardlink_cache_key(title="The Greatest") is None
+
+    cache = {"billie eilish - the greatest": "/tmp/billie.m4a"}
+    success, _ = deduplicate_by_hardlink(
+        "/tmp/lana/The Greatest.m4a",
+        cache,
+        "Lana Del Rey - The Greatest",
+        artist="Lana Del Rey",
+        title="The Greatest",
+    )
+    assert success is False
+
+
+def test_downloader_playlist_reference_reuses_completed_without_hardlink(mock_env):
     """
-    Verify that when a track already exists as a completed file in the library,
-    syncing a playlist containing that track will automatically hardlink the file
-    instead of triggering a yt-dlp download.
+    Verify that playlist sync in reference-only mode reuses canonical artist paths
+    without creating playlist-local audio hardlinks.
     """
     music_dir = mock_env["music_dir"]
     
@@ -222,23 +330,14 @@ def test_downloader_hardlinks_duplicates(mock_env):
         success = run_yt_download("Chill Hits", is_playlist=True)
         assert success is True
         
-        # Verify subprocess.run was NEVER called because we hardlinked instead
+        # Verify subprocess.run was NEVER called because we reused canonical path
         assert mock_run.call_count == 0
-        
-        # Verify that the hardlinked files were created inside the playlist directory
-        expected_audio = playlist_dir / "Born To Die.m4a"
-        expected_lrc = playlist_dir / "Born To Die.lrc"
-        
-        assert expected_audio.exists()
-        assert expected_lrc.exists()
-        assert expected_audio.read_bytes() == b"audio_bytes_original"
-        assert expected_lrc.read_bytes() == b"lyrics_bytes_original"
-        
-        # Verify both paths are indeed hardlinks of each other (they share the same inode!)
-        assert os.stat(audio_path).st_ino == os.stat(expected_audio).st_ino
-        assert os.stat(lrc_path).st_ino == os.stat(expected_lrc).st_ino
-        
-        # Check SQLite DB to confirm status is completed and file_path points to the playlist directory
+
+        # Verify no playlist-local audio copies are created
+        assert not (playlist_dir / "Born To Die.m4a").exists()
+        assert not (playlist_dir / "Born To Die.lrc").exists()
+
+        # Check SQLite DB to confirm status is completed and file_path points to canonical artist path
         with get_db_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -248,4 +347,122 @@ def test_downloader_hardlinks_duplicates(mock_env):
             row = cursor.fetchone()
             assert row is not None
             assert row["status"] == "completed"
-            assert row["file_path"] == str(expected_audio)
+            assert row["file_path"] == str(audio_path)
+
+
+def test_playlist_reference_downloads_to_artist_directory(mock_env):
+    """New playlist tracks download once into canonical artist directory."""
+    music_dir = mock_env["music_dir"]
+
+    playlist_dir = music_dir / "playlist" / "Road Trip"
+    playlist_dir.mkdir(parents=True, exist_ok=True)
+    (playlist_dir / "tracks.txt").write_text("Akon - Lonely\n")
+
+    def side_effect_subprocess(cmd, *args, **kwargs):
+        for i, arg in enumerate(cmd):
+            if arg == "--output":
+                out_path = cmd[i + 1].replace(".%(ext)s", ".m4a")
+                with open(out_path, "wb") as f:
+                    f.write(b"akon_audio")
+                break
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.stdout = "Success"
+        proc.stderr = ""
+        return proc
+
+    with patch("subprocess.run", side_effect=side_effect_subprocess), \
+         patch("music_manager.downloader.embed_m4a_metadata", return_value=(True, str(music_dir / "artist" / "Akon" / "Lonely.m4a"))):
+        from music_manager.downloader import run_yt_download
+        assert run_yt_download("Road Trip", is_playlist=True) is True
+
+    canonical = music_dir / "artist" / "Akon" / "Lonely.m4a"
+    assert canonical.exists()
+    assert not (playlist_dir / "Lonely.m4a").exists()
+
+    from music_manager.database import get_db_connection
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT status, file_path FROM tracks t JOIN artists a ON t.artist_id=a.id WHERE a.name='Road Trip' AND a.is_playlist=1"
+        )
+        row = cursor.fetchone()
+        assert row["status"] == "completed"
+        assert row["file_path"] == str(canonical)
+
+
+def test_download_single_track_skips_canonical_for_edit_variant_mismatch(mock_env):
+    music_dir = mock_env["music_dir"]
+    artist_dir = music_dir / "artist" / "Billie Eilish"
+    artist_dir.mkdir(parents=True, exist_ok=True)
+    # Existing base-version canonical file should not satisfy an explicit edit variant.
+    (artist_dir / "Happier Than Ever.m4a").write_bytes(b"base_version")
+
+    def side_effect_subprocess(cmd, *args, **kwargs):
+        for i, arg in enumerate(cmd):
+            if arg == "--output":
+                out_path = cmd[i + 1].replace(".%(ext)s", ".m4a")
+                with open(out_path, "wb") as f:
+                    f.write(b"edit_version")
+                break
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.stdout = "Success"
+        proc.stderr = ""
+        return proc
+
+    mismatch_match = {
+        "trackName": "Happier Than Ever",
+        "artistName": "Billie Eilish",
+        "collectionName": "Happier Than Ever",
+    }
+
+    with patch("subprocess.run", side_effect=side_effect_subprocess) as mock_run, \
+         patch("music_manager.downloader.resolve_itunes_metadata", return_value=mismatch_match):
+        from music_manager.downloader import download_single_track
+
+        success, audio_path, skipped = download_single_track(
+            "Billie Eilish - Happier Than Ever - Edit",
+            str(artist_dir),
+            audio_format="m4a",
+            index=1,
+            total=1,
+            album="Happier Than Ever (Edit)",
+        )
+
+    assert success is True
+    assert skipped is False
+    assert mock_run.call_count == 1
+    assert audio_path == str(artist_dir / "Happier Than Ever - Edit.m4a")
+
+
+def test_download_single_track_allows_canonical_for_collab_when_artist_matches(mock_env):
+    music_dir = mock_env["music_dir"]
+    artist_dir = music_dir / "artist" / "Billie Eilish"
+    artist_dir.mkdir(parents=True, exist_ok=True)
+    canonical = artist_dir / "&burn.m4a"
+    canonical.write_bytes(b"collab_audio")
+
+    collab_match = {
+        "trackName": "&burn",
+        "artistName": "Billie Eilish & Vince Staples",
+        "collectionName": "&burn (with Vince Staples)",
+    }
+
+    with patch("subprocess.run") as mock_run, \
+         patch("music_manager.downloader.resolve_itunes_metadata", return_value=collab_match):
+        from music_manager.downloader import download_single_track
+
+        success, audio_path, skipped = download_single_track(
+            "Billie Eilish - &burn (with Vince Staples)",
+            str(artist_dir),
+            audio_format="m4a",
+            index=1,
+            total=1,
+            album="&burn (with Vince Staples)",
+        )
+
+    assert success is True
+    assert skipped is True
+    assert audio_path == str(canonical)
+    assert mock_run.call_count == 0

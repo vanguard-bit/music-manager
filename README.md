@@ -6,13 +6,14 @@ A local music library tool that downloads tracks from YouTube, embeds iTunes met
 
 ## Features
 
-- **Playlists & Space-saving Deduplication** — support custom playlists under `MUSIC_DIR/playlist/<Playlist Name>`. Sync them like regular artists using the `--playlist` (`-p`) flag. Uses an **in-memory database-driven cache** to automatically **hardlink** duplicate tracks across artists and playlists, taking zero additional disk space and linking in under a microsecond!
+- **Playlists (Reference-only + M3U)** — support custom playlists under `MUSIC_DIR/playlist/<Playlist Name>`. Sync with `--playlist` (`-p`) and keep a single canonical audio copy under `artist/...`; playlist rows reference canonical paths and auto-export `<playlist>.m3u` + `<playlist>.missing.csv`.
 - **True sync** — reads your tracklist (CSV or TXT), adds new tracks to the DB, deletes tracks you removed from the tracklist (deleting both their database rows and physical `.m4a`/`.lrc` files from disk), then downloads what's pending.
 - **Safe removal & Purging** — `remove` deletes tracks from the SQLite DB leaving physical files untouched. `delete` removes entries from the DB AND physically purges the associated `.m4a` and `.lrc` files from disk in one command.
 - **iTunes metadata embedding** — artwork (1200×1200), title, artist, album, genre, release date, track/disc numbers, explicit flag, all written into M4A tags. Album-first lookup when the CSV includes `Album Name` keeps tracks on the same release (better for Navidrome/Symphonium).
 - **Re-embed** — re-fetch iTunes tags and lyrics for existing files without re-downloading (`re-embed --all`, single track, or multiple `--track` titles). Parallel workers (`--threads`) and per-album artwork caching for speed.
 - **Synced lyrics** — fetches timestamped `.lrc` lyrics from LRCLIB and embeds them alongside each track.
-- **Duplicate prevention** — checks the SQLite DB and filesystem before starting any download; never re-downloads a completed track. Tracks renamed to their iTunes canonical title after embedding are correctly preserved as completed on subsequent syncs.
+- **Duplicate prevention + canonical reuse** — checks the SQLite DB and filesystem before starting any download; never re-downloads a completed track. Reuse checks run on full `Artist - Title` query and may reuse a canonical file whose filename differs slightly from the requested query title.
+- **Punctuation-title fallback search** — when a title is punctuation-only (for example `!!!!!!!`) and the first YouTube search returns zero items, downloader retries once with album context (`<artist> <album> intro`) to improve hit rate.
 - **Repair paths** — rename files to canonical iTunes titles and fix DB `file_path` values after embedding.
 - **Concurrent downloads** — configurable thread pool for parallel yt-dlp execution.
 - **Rich CLI** — coloured tables, progress output, and clear error messages.
@@ -55,8 +56,8 @@ This application supports rich terminal tab autocompletion (completes artist and
 ├── playlist/
 │   └── Chill Hits/
 │       ├── tracks.txt           ← playlist tracklist
-│       ├── Espresso.m4a         ← Hardlink to Sabrina Carpenter/Espresso.m4a
-│       └── Espresso.lrc         ← Hardlink to Sabrina Carpenter/Espresso.lrc
+│       ├── Chill Hits.m3u       ← exported playlist references
+│       └── Chill Hits.missing.csv
 └── music_manager.db             ← SQLite database
 ```
 
@@ -108,6 +109,14 @@ music-manager re-embed "Sabrina Carpenter" --track "Espresso" "Feather"
 
 # Rename files + fix DB paths after embedding
 music-manager repair-paths "Sabrina Carpenter"
+
+# Playlist reference export + legacy cleanup
+music-manager export-m3u "Chill Hits"
+music-manager cleanup-playlist-links "Chill Hits" --dry-run
+
+# Optional: pull Spotify playlist → playlist.csv (isolated module; see docs/contracts)
+pip install -e ".[spotify-browser]"
+music-manager pull-playlist "Chill Hits" --url "https://open.spotify.com/playlist/…" --browser firefox
 ```
 
 ---

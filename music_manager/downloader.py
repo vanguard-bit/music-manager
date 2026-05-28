@@ -2,6 +2,7 @@ import os
 import subprocess
 import shutil
 import threading
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from rich.console import Console
 
@@ -9,6 +10,7 @@ from music_manager.config import PROJECT_ROOT, COOKIES_PATH, MUSIC_DIR
 from music_manager.metadata import (
     sanitize_filename,
     parse_track_query,
+    primary_artist,
     cleanup_artist_dir,
     embed_m4a_metadata,
     resolve_canonical_title,
@@ -17,6 +19,15 @@ from music_manager.metadata import (
 
 console = Console()
 print_lock = threading.Lock()
+_STRICT_VARIANT_TOKENS = (
+    "edit",
+    "remix",
+    "live",
+    "acoustic",
+    "demo",
+    "instrumental",
+    "karaoke",
+)
 
 
 def safe_print(*args, **kwargs):
@@ -25,15 +36,88 @@ def safe_print(*args, **kwargs):
         console.print(*args, **kwargs)
 
 
-def deduplicate_by_hardlink(expected_path, completed_cache, title):
-    """Checks the in-memory completed_cache for title matching, and creates a hardlink if found.
+def _normalized_text(value):
+    if not value:
+        return ""
+    return re.sub(r"[^a-z0-9]+", " ", str(value).lower()).strip()
+
+
+def _split_people_tokens(fragment):
+    cleaned = _normalized_text(fragment)
+    if not cleaned:
+        return []
+    parts = re.split(r"\b(?:and|x|with)\b|,|&", cleaned)
+    tokens = []
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        for token in p.split():
+            if len(token) >= 3:
+                tokens.append(token)
+    return tokens
+
+
+def _extract_collaborator_tokens(title):
+    if not title:
+        return []
+    title_str = str(title)
+    tokens = []
+    # Parenthesized forms: "(with X)", "(feat. X)"
+    for marker in ("with", "feat", "featuring"):
+        pattern = re.compile(rf"\({marker}\.?\s+([^)]+)\)", re.IGNORECASE)
+        for m in pattern.finditer(title_str):
+            tokens.extend(_split_people_tokens(m.group(1)))
+    # Inline forms: "- feat X", " feat. X", " with X"
+    inline = re.search(r"(?:^|[\s\-])(?:with|feat\.?|featuring)\s+(.+)$", title_str, re.IGNORECASE)
+    if inline:
+        tokens.extend(_split_people_tokens(inline.group(1)))
+    return sorted(set(tokens))
+
+
+def _variant_guard_failed(requested_title, match):
+    """Return True when canonical reuse is unsafe for a variant query."""
+    req = _normalized_text(requested_title)
+    if not req:
+        return False
+
+    cand_title = _normalized_text((match or {}).get("trackName"))
+    cand_artist = _normalized_text((match or {}).get("artistName"))
+    candidate_text = f"{cand_title} {cand_artist}".strip()
+
+    # Strict version qualifiers must exist in candidate metadata too.
+    for token in _STRICT_VARIANT_TOKENS:
+        if re.search(rf"\b{re.escape(token)}\b", req) and not re.search(rf"\b{re.escape(token)}\b", candidate_text):
+            return True
+
+    # For collaborator qualifiers, at least one collaborator token should appear.
+    collaborator_tokens = _extract_collaborator_tokens(requested_title)
+    if collaborator_tokens and not any(t in candidate_text for t in collaborator_tokens):
+        return True
+
+    return False
+
+
+def hardlink_cache_key(track_query=None, artist=None, title=None):
+    """Cache key for cross-collection dedup; must include artist (not title alone)."""
+    if track_query:
+        return track_query.lower().strip()
+    if artist and title:
+        return f"{artist.strip()} - {title.strip()}".lower()
+    return None
+
+
+def deduplicate_by_hardlink(expected_path, completed_cache, track_query, artist=None, title=None):
+    """Match completed library files by full query (artist + title), then hardlink if found.
 
     Returns:
         (success, resolved_cached_path)
     """
     if not completed_cache:
         return False, None
-    key = title.lower().strip()
+    key = hardlink_cache_key(track_query, artist, title)
+    if not key:
+        return False, None
     if key in completed_cache:
         cached_path = completed_cache[key]
         if cached_path and os.path.exists(cached_path):
@@ -59,7 +143,7 @@ def deduplicate_by_hardlink(expected_path, completed_cache, title):
     return False, None
 
 
-def download_single_track(track_query, artist_dir, cookies_from_browser=None, audio_format="m4a", index=1, total=1, completed_cache=None, artist_id=None, album=None):
+def download_single_track(track_query, artist_dir, cookies_from_browser=None, audio_format="m4a", index=1, total=1, completed_cache=None, artist_id=None, album=None, reference_only=False):
     """
     Downloads a single track using yt-dlp.
     Checks the SQLite database and filesystem first to skip already downloaded or canonical files.
@@ -90,25 +174,46 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
     output_stem = sanitize_filename(title or track_query)
     expected_path = os.path.join(artist_dir, f"{output_stem}.{audio_format}")
 
-    # 1.5 Try hardlink deduplication from the completed tracks cache
+    # 1.5 Try deduplication from completed cache.
+    # In reference-only mode we reuse the canonical path directly (no playlist hardlinks).
     if completed_cache:
-        success, linked_path = deduplicate_by_hardlink(expected_path, completed_cache, title or track_query)
-        if success:
-            safe_print(f"[{index}/{total}] [bold green]Linked from cache (disk space saved!):[/bold green] {track_query}")
-            return True, expected_path, True
+        cache_key = hardlink_cache_key(track_query, artist=artist, title=title)
+        cached_path = completed_cache.get(cache_key) if cache_key else None
+        if cached_path and os.path.exists(cached_path):
+            if reference_only:
+                safe_print(f"[{index}/{total}] [bold green]Reused cached file:[/bold green] {track_query}")
+                return True, cached_path, True
+            success, linked_path = deduplicate_by_hardlink(
+                expected_path, completed_cache, track_query, artist=artist, title=title
+            )
+            if success:
+                safe_print(f"[{index}/{total}] [bold green]Linked from cache (disk space saved!):[/bold green] {track_query}")
+                return True, expected_path, True
 
     # 2. Check if the canonical embedded file already exists on the filesystem
     if audio_format == "m4a":
         try:
             match = resolve_itunes_metadata(artist, title, album)
             if match:
-                canonical_name = sanitize_filename(
-                    resolve_canonical_title(match["trackName"], title)
-                )
-                canonical_path = os.path.join(artist_dir, f"{canonical_name}.{audio_format}")
-                if os.path.exists(canonical_path) and os.path.getsize(canonical_path) > 0:
-                    safe_print(f"[{index}/{total}] [bold yellow]Skipping download (already fully embedded):[/bold yellow] {track_query}")
-                    return True, canonical_path, True
+                if _variant_guard_failed(title, match):
+                    safe_print(
+                        f"[{index}/{total}] [dim]Canonical reuse skipped for variant request:[/dim] {track_query}"
+                    )
+                else:
+                    canonical_name = sanitize_filename(
+                        resolve_canonical_title(match["trackName"], title)
+                    )
+                    canonical_path = os.path.join(artist_dir, f"{canonical_name}.{audio_format}")
+                    if os.path.exists(canonical_path) and os.path.getsize(canonical_path) > 0:
+                        query_stem = sanitize_filename(title or track_query)
+                        variant_note = ""
+                        if canonical_name.lower() != query_stem.lower():
+                            variant_note = f" (canonical title differs from query title '{title}')"
+                        safe_print(
+                            f"[{index}/{total}] [bold cyan]No download needed:[/bold cyan] "
+                            f"found existing canonical file '{os.path.basename(canonical_path)}' for {track_query}{variant_note}"
+                        )
+                        return True, canonical_path, True
         except Exception:
             pass
 
@@ -123,47 +228,63 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
 
     # Clean up the search query for YouTube to avoid fuzzy search mismatches
     # e.g., "Artist1, Artist2, Artist3 - Song Title" -> "Artist1 - Song Title"
-    primary_artist = artist.split(",")[0].strip() if artist else ""
-    if primary_artist and title:
-        search_query = f"{primary_artist} - {title}"
+    lookup_artist = primary_artist(artist)
+    if lookup_artist and title:
+        search_query = f"{lookup_artist} - {title}"
     else:
         search_query = track_query
 
     # 4. Trigger yt-dlp to download the track
-    cmd = [
-        ytdlp_bin,
-        "--js-runtimes",
-        "node",
-        "--remote-components",
-        "ejs:github",
-        "--extract-audio",
-        "--audio-format",
-        audio_format,
-        "--no-embed-thumbnail",
-        "--no-embed-metadata",
-        "--no-write-thumbnail",
-        "--force-overwrites",
-        "--output",
-        f"{artist_dir}/{output_stem}.%(ext)s",
-        f"ytsearch1:{search_query}",
-    ]
+    def _build_cmd(query):
+        return [
+            ytdlp_bin,
+            "--js-runtimes",
+            "node",
+            "--remote-components",
+            "ejs:github",
+            "--extract-audio",
+            "--audio-format",
+            audio_format,
+            "--no-embed-thumbnail",
+            "--no-embed-metadata",
+            "--no-write-thumbnail",
+            "--force-overwrites",
+            "--output",
+            f"{artist_dir}/{output_stem}.%(ext)s",
+            f"ytsearch1:{query}",
+        ]
 
-    # Add cookies if available
-    if cookies_from_browser:
-        cmd.extend(["--cookies-from-browser", cookies_from_browser])
-    elif COOKIES_PATH and os.path.exists(COOKIES_PATH):
-        cmd.extend(["--cookies", COOKIES_PATH])
-
-    try:
-        process = subprocess.run(
+    def _run_download(query):
+        cmd = _build_cmd(query)
+        if cookies_from_browser:
+            cmd.extend(["--cookies-from-browser", cookies_from_browser])
+        elif COOKIES_PATH and os.path.exists(COOKIES_PATH):
+            cmd.extend(["--cookies", COOKIES_PATH])
+        return subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
+
+    try:
+        process = _run_download(search_query)
         if process.returncode == 0 and os.path.exists(expected_path):
             safe_print(f"[{index}/{total}] [bold green]Successfully downloaded:[/bold green] {track_query}")
             return True, expected_path, False
+
+        # Edge case: punctuation-only titles (e.g. "!!!!!!!") often return zero results.
+        # Retry once with album context to disambiguate the intro/interlude track.
+        punctuation_only_title = bool(title) and not re.search(r"[a-zA-Z0-9]", title)
+        if punctuation_only_title and album and lookup_artist:
+            fallback_query = f"{lookup_artist} {album} intro".strip()
+            safe_print(
+                f"[{index}/{total}] [dim]Retrying with album context for punctuation-only title:[/dim] {track_query}"
+            )
+            process = _run_download(fallback_query)
+            if process.returncode == 0 and os.path.exists(expected_path):
+                safe_print(f"[{index}/{total}] [bold green]Successfully downloaded:[/bold green] {track_query}")
+                return True, expected_path, False
 
         err_msg = process.stderr or process.stdout or ""
         last_lines = "\n".join(
@@ -202,6 +323,14 @@ def embed_track_task(track_id, audio_path, artist, title, album=None):
         raise e
 
 
+def _playlist_track_storage_dir(track_query):
+    """Canonical storage directory for playlist tracks in reference-only mode."""
+    from music_manager.database import sanitize_artist_name
+    artist, _ = parse_track_query(track_query)
+    root_artist = sanitize_artist_name(primary_artist(artist) or "Unknown Artist")
+    return os.path.join(MUSIC_DIR, "artist", root_artist)
+
+
 def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", threads=3, is_playlist=False, sync_delete=True):
     """
     Executes the concurrent download queue process for an artist or playlist.
@@ -233,6 +362,7 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
  
     # 2. Resolve artist_id from database
     artist_dir = get_collection_dir(artist_name, is_playlist=is_playlist)
+    reference_only = bool(is_playlist)
     os.makedirs(artist_dir, exist_ok=True)
  
     with get_db_connection() as conn:
@@ -244,19 +374,17 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
         else:
             artist_id = get_or_create_collection(conn, artist_name, is_playlist=is_playlist)
  
-    # Build completed tracks cache mapping lowercase title and query to physical file path
+    # Build completed tracks cache: full "Artist - Title" query only (avoids title collisions)
     completed_cache = {}
     try:
         with get_db_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT query, title, file_path FROM tracks WHERE status = 'completed' AND file_path IS NOT NULL")
+            cursor.execute("SELECT query, file_path FROM tracks WHERE status = 'completed' AND file_path IS NOT NULL")
             for r in cursor.fetchall():
                 fp = r["file_path"]
-                if fp:
-                    if r["title"]:
-                        completed_cache[r["title"].lower().strip()] = fp
-                    if r["query"]:
-                        completed_cache[r["query"].lower().strip()] = fp
+                key = hardlink_cache_key(track_query=r["query"])
+                if fp and key:
+                    completed_cache[key] = fp
     except Exception:
         pass
 
@@ -288,10 +416,14 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
  
         total = len(pending_tracks)
         for i, track in enumerate(pending_tracks, 1):
+            target_dir = artist_dir
+            if reference_only:
+                target_dir = _playlist_track_storage_dir(track["query"])
+                os.makedirs(target_dir, exist_ok=True)
             future = download_executor.submit(
                 download_single_track,
                 track["query"],
-                artist_dir,
+                target_dir,
                 cookies_from_browser=cookies_from_browser,
                 audio_format=audio_format,
                 index=i,
@@ -299,6 +431,7 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
                 completed_cache=completed_cache,
                 artist_id=artist_id,
                 album=track.get("album"),
+                reference_only=reference_only,
             )
             download_futures[future] = track
 
@@ -360,6 +493,13 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
 
     # 5. Clean up the artist folder at the end of the sync process
     cleanup_artist_dir(artist_dir, audio_ext=audio_format)
+
+    if reference_only:
+        try:
+            from music_manager.database import export_playlist_m3u
+            export_playlist_m3u(artist_name, fail_on_missing=False)
+        except Exception as exc:
+            safe_print(f"[yellow]⚠ Playlist M3U export skipped ({exc})[/yellow]")
 
     safe_print(f"\n[bold green]Sync process for '{artist_name}' completed.[/bold green]")
     return True
