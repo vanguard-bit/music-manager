@@ -50,6 +50,7 @@ def cmd_sync(args):
     audio_format = args.format
     browser = args.cookies_from_browser or None
     is_playlist = getattr(args, "playlist", False)
+    sync_delete = not getattr(args, "no_sync_delete", False)
 
     coll_type = "playlist" if is_playlist else "artist"
     console.print(
@@ -62,6 +63,7 @@ def cmd_sync(args):
         audio_format=audio_format,
         threads=threads,
         is_playlist=is_playlist,
+        sync_delete=sync_delete,
     )
     if success:
         console.print(f"\n[bold green]✓ Sync complete for '{artist}'.[/bold green]")
@@ -416,7 +418,13 @@ def cmd_reembed(args):
     is_playlist = getattr(args, "playlist", False)
     coll_type = "playlist" if is_playlist else "artist"
     mode = "dry run" if args.dry_run else "re-embed"
-    scope = "all tracks" if args.all else f"{len(args.track)} track selection(s)"
+    failed_only = getattr(args, "failed", False)
+    if failed_only:
+        scope = "failed tracks only"
+    elif args.all:
+        scope = "all tracks"
+    else:
+        scope = f"{len(args.track)} track selection(s)"
     threads = max(1, args.threads)
 
     console.print(
@@ -454,6 +462,7 @@ def cmd_reembed(args):
                 is_playlist=is_playlist,
                 track_fragments=args.track,
                 all_tracks=args.all,
+                failed_only=failed_only,
                 dry_run=args.dry_run,
                 progress_callback=on_progress,
                 threads=threads,
@@ -619,6 +628,11 @@ def build_parser():
                         help="Output audio format (default: m4a).").completer = argcomplete.completers.ChoicesCompleter(["m4a", "mp3", "opus", "ogg", "wav", "flac"])
     p_sync.add_argument("--cookies-from-browser", metavar="BROWSER",
                         help="Pass browser name to use its cookies (e.g. chrome, firefox).").completer = argcomplete.completers.ChoicesCompleter(["chrome", "firefox", "brave", "edge", "opera", "vivaldi", "chromium"])
+    p_sync.add_argument(
+        "--no-sync-delete",
+        action="store_true",
+        help="Only upsert — do not remove tracks absent from the tracklist.",
+    )
     p_sync.set_defaults(func=cmd_sync)
 
     # bootstrap
@@ -708,6 +722,8 @@ def build_parser():
     grp_reembed = p_reembed.add_mutually_exclusive_group(required=True)
     grp_reembed.add_argument("--all", action="store_true",
                              help="Re-embed ALL tracks for this artist/playlist.")
+    grp_reembed.add_argument("--failed", action="store_true",
+                             help="Re-embed only tracks with status 'failed' that have a file on disk.")
     grp_reembed.add_argument("--track", nargs="+", metavar="TITLE",
                              help="Re-embed tracks whose title/query contains any TITLE (case-insensitive). "
                                   "Pass multiple titles to re-embed several tracks at once.")

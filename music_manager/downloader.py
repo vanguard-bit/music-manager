@@ -194,7 +194,7 @@ def embed_track_task(track_id, audio_path, artist, title, album=None):
         raise e
 
 
-def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", threads=3, is_playlist=False):
+def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", threads=3, is_playlist=False, sync_delete=True):
     """
     Executes the concurrent download queue process for an artist or playlist.
     
@@ -207,7 +207,7 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
     from music_manager.database import bootstrap_collection, get_db_connection, get_or_create_collection, get_collection_dir
  
     # 1. Bootstrap artist tracks (true sync: add new + remove stale)
-    result = bootstrap_collection(artist_name, is_playlist=is_playlist, sync_delete=True)
+    result = bootstrap_collection(artist_name, is_playlist=is_playlist, sync_delete=sync_delete)
     removed = result.get("removed", 0)
     from music_manager.database import format_tracklist_duplicate_warning
 
@@ -313,12 +313,16 @@ def run_yt_download(artist_name, cookies_from_browser=None, audio_format="m4a", 
                                     (audio_path, track_id)
                                 )
                     else:
-                        # Submit to embedding executor
+                        # Use the artist from the track query, not the collection name.
+                        # For playlists, artist_name is e.g. "current" which is useless
+                        # for iTunes lookup. The query is "Adele - Skyfall" → artist="Adele".
+                        embed_artist, _ = parse_track_query(track_query)
+                        embed_artist = embed_artist or artist_name
                         embed_future = embed_executor.submit(
                             embed_track_task,
                             track_id,
                             audio_path,
-                            artist_name,
+                            embed_artist,
                             title,
                             album,
                         )
