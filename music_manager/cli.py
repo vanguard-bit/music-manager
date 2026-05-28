@@ -77,7 +77,7 @@ def cmd_bootstrap(args):
     from music_manager.database import bootstrap_collection
 
     artist = args.artist
-    sync_delete = not args.no_sync_delete
+    sync_delete = not getattr(args, "no_sync_delete", False)
     is_playlist = getattr(args, "playlist", False)
     coll_type = "playlist" if is_playlist else "artist"
     mode = "sync" if sync_delete else "upsert-only"
