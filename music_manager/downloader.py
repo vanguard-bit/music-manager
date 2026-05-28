@@ -121,6 +121,14 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
     if not os.path.exists(ytdlp_bin):
         ytdlp_bin = shutil.which("yt-dlp") or "yt-dlp"
 
+    # Clean up the search query for YouTube to avoid fuzzy search mismatches
+    # e.g., "Artist1, Artist2, Artist3 - Song Title" -> "Artist1 - Song Title"
+    primary_artist = artist.split(",")[0].strip() if artist else ""
+    if primary_artist and title:
+        search_query = f"{primary_artist} - {title}"
+    else:
+        search_query = track_query
+
     # 4. Trigger yt-dlp to download the track
     cmd = [
         ytdlp_bin,
@@ -137,7 +145,7 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
         "--force-overwrites",
         "--output",
         f"{artist_dir}/{output_stem}.%(ext)s",
-        f"ytsearch1:{track_query}",
+        f"ytsearch1:{search_query}",
     ]
 
     # Add cookies if available

@@ -704,6 +704,12 @@ def test_bootstrap_artist_sync_delete(tmp_path):
         assert not video_games_file.exists()
         assert not video_games_lrc.exists()
 
+        # Assert removed_tracks.txt was written in the collection's directory
+        removed_file = artist_dir / "removed_tracks.txt"
+        assert removed_file.exists()
+        removed_content = removed_file.read_text()
+        assert "Lana Del Rey - Video Games" in removed_content
+
         with get_db_connection() as conn:
             c = conn.cursor()
             c.execute("SELECT COUNT(*) AS n FROM tracks")

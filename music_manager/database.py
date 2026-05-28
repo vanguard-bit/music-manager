@@ -371,6 +371,17 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
                     removed = len(stale_to_delete)
                     deleted_queries = {row["query"] for row in stale_to_delete}
 
+                    # Write the removed tracks to removed_tracks.txt in the artist/playlist directory
+                    removed_file_path = os.path.join(artist_dir, "removed_tracks.txt")
+                    try:
+                        with open(removed_file_path, "w", encoding="utf-8") as rf:
+                            rf.write("# Removed Tracks\n")
+                            rf.write("The following tracks were removed during the sync because they were absent from the tracklist:\n\n")
+                            for row in sorted(stale_to_delete, key=lambda x: x["query"]):
+                                rf.write(f"- {row['query']}\n")
+                    except Exception:
+                        pass
+
             # ── Load existing completed rows (keyed by query) ───────────────
             # Used below to prevent downgrading tracks that were already
             # embedded and renamed to a canonical iTunes title that no longer

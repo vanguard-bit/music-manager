@@ -56,9 +56,10 @@ def normalize_for_match(text):
     text = text.lower()
     text = text.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
     text = text.replace("—", "-").replace("–", "-")
-    text = " ".join(text.split())
     # Keep alphanumeric characters, spaces, and asterisks (important for censorship pattern matches)
     text = re.sub(r"[^\w\s\*]", "", text)
+    # Normalize spaces after character removal
+    text = " ".join(text.split())
     return text.strip()
 
 
@@ -320,6 +321,28 @@ def resolve_track_on_album(artist, album, title):
     if is_mocked:
         return None
 
+    # Strategy 1.5: Fallback to listing all artist collections and matching by album name
+    # (very useful for explicit or keyword-filtered albums like Lana Del Rey's "Lust for Life")
+    for col_id in _get_artist_collection_ids(artist):
+        try:
+            col_url = f"https://itunes.apple.com/lookup?id={col_id}"
+            col_res = fetch_json(col_url).get("results", [])
+            if col_res and col_res[0].get("wrapperType") == "collection":
+                col = col_res[0]
+                if albums_match(album, col.get("collectionName", "")):
+                    for track in _get_album_tracks(col_id):
+                        if track.get("wrapperType") != "track" or track.get("kind") != "song":
+                            continue
+                        if titles_match(title, track.get("trackName", "")):
+                            if passes_match_quality(artist, title, track):
+                                track_dict = dict(track)
+                                track_dict["collectionName"] = col.get("collectionName")
+                                if "releaseDate" in col:
+                                    track_dict["collectionReleaseDate"] = col["releaseDate"]
+                                return track_dict
+        except Exception:
+            continue
+
     # Strategy 2: Fallback to searching the song directly to locate its collection (e.g. for explicit releases)
     try:
         song_match = search_itunes(artist, title)
@@ -405,9 +428,54 @@ def fetch_cover_for_match(match):
     return _fetch_album_art_by_url(art_url)
 
 
+def is_valid_substring_match(expected_title, candidate_title):
+    """
+    Verify if a candidate title is a valid version/remix of expected title,
+    rather than a completely different song (like 'Cherry Blossom' for 'Cherry').
+    """
+    exp_norm = clean_title_for_comparison(expected_title)
+    cand_norm = clean_title_for_comparison(candidate_title)
+    if not exp_norm or not cand_norm or exp_norm not in cand_norm:
+        return False
+    
+    # If they are exactly equal, it's a match
+    if exp_norm == cand_norm:
+        return True
+        
+    # Check original candidate title format
+    # The extra text in candidate must be inside parentheticals, brackets, or after a separator like '-' or 'feat'
+    cand_lower = candidate_title.lower()
+    exp_lower = expected_title.lower()
+    
+    if exp_lower in cand_lower:
+        start_idx = cand_lower.find(exp_lower)
+        end_idx = start_idx + len(exp_lower)
+        
+        # Get the suffix (characters after the expected title)
+        suffix = cand_lower[end_idx:].strip()
+        if not suffix:
+            return True
+            
+        # Suffix must start with a parenthetical, bracket, hyphen, or version indicator
+        if suffix[0] in "([{-/\\":
+            return True
+        if suffix.startswith("feat") or suffix.startswith("with") or suffix.startswith("remix") or suffix.startswith("mix"):
+            return True
+            
+        # Check if there is a hyphen or separator in the suffix
+        if any(sep in suffix for sep in ("-", "–", "—", "~", ":")):
+            return True
+            
+        # If it's just plain words (like "blossom" in "cherry blossom"), it's not a match!
+        return False
+        
+    return False
+
+
 @lru_cache(maxsize=256)
 def search_itunes(artist, title):
-    term = f"{artist} {title}".strip()
+    clean_artist = artist.split(",")[0].strip() if artist else ""
+    term = f"{clean_artist} {title}".strip()
     url = "https://itunes.apple.com/search?" + urllib.parse.urlencode(
         {"term": term, "media": "music", "entity": "song", "limit": 25}
     )
@@ -426,25 +494,18 @@ def search_itunes(artist, title):
             return result
 
     # 2. Second Pass: Try substring match of normalized titles (excluding remixes)
-    title_norm = clean_title_for_comparison(title)
     for result in results:
         track_name = result.get("trackName", "")
-        track_name_norm = clean_title_for_comparison(track_name)
         if "remix" in track_name.lower() or "radio edit" in track_name.lower():
             continue
-        if title_norm and track_name_norm:
-            # Expected title should be a substring of candidate title, e.g. "Art Deco" in "Art Deco (Parov Stelar version)"
-            # But NOT the other way around: "Love" (candidate) should NOT match "Love song" (expected)
-            if title_norm in track_name_norm:
-                return result
+        if is_valid_substring_match(title, track_name):
+            return result
 
     # 3. Third Pass: Substring match including remixes
     for result in results:
         track_name = result.get("trackName", "")
-        track_name_norm = clean_title_for_comparison(track_name)
-        if title_norm and track_name_norm:
-            if title_norm in track_name_norm:
-                return result
+        if is_valid_substring_match(title, track_name):
+            return result
 
     # 4. Fallback Pass: Deep Artist Lookup for Censored Keywords
     fallback_match = _resolve_censored_track_fallback(artist, title)
