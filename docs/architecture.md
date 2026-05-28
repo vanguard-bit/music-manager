@@ -8,13 +8,17 @@ How Music Manager is structured and how the pieces fit together.
 
 ```
 music_manager/
-├── __init__.py       version string
-├── config.py         paths and credentials
-├── database.py       SQLite schema, CRUD, bootstrap/sync/collection logic
-├── metadata.py       iTunes API, LRCLIB lyrics, Mutagen embedding
-├── downloader.py     yt-dlp subprocess runner, reference-only playlist resolver, concurrent queue
-├── cli.py            argparse frontend (sync/bootstrap/status/list/remove/delete/repair-paths/re-embed/export-m3u/cleanup-playlist-links)
-└── tui.py            Rich interactive TUI (artists/playlists browser)
+├── __init__.py           version string
+├── config.py             paths and credentials (MUSIC_DIR, DB_PATH, COOKIES_PATH)
+├── database.py           SQLite schema, CRUD, bootstrap/sync/re-embed/repair/export
+├── metadata.py           iTunes API, LRCLIB lyrics, Mutagen embedding
+├── downloader.py         yt-dlp runner, reference-only playlist dedup, concurrent queue
+├── cli.py                argparse frontend (all subcommands except TUI)
+├── tui.py                Rich interactive TUI (via main.py tui only)
+├── playlist_contract.py  TrackEntry shape + write_spotify_csv() (stable contract)
+├── playlist_pull.py        orchestrates optional sources → playlist.csv
+└── sources/              volatile external fetchers (not imported by core paths)
+    └── spotify_browser.py   Spotify Pathfinder / embed / REST fallback
 ```
 
 ---
@@ -54,7 +58,7 @@ Tracklist (CSV / TXT)
         └── embed_track_task()      (sequential executor, 1 thread)
              • resolve_itunes_metadata()  ← metadata.py (album-first, lru_cache)
              • fetch_cover_for_match()    ← 1200×1200 art, cached per collectionId
-             • fetch_synced_lyrics()      ← LRCLIB
+             • fetch_synced_lyrics()      ← LRCLIB (lrclib.net/api/search)
              • write M4A tags             ← Mutagen
              • rename to canonical title
              • write .lrc file
@@ -71,6 +75,21 @@ Tracklist (CSV / TXT)
    • completed tracks only
    • resolve_itunes_metadata + rename + UPDATE file_path
 ```
+
+---
+
+## External services
+
+| Service | Role | Module |
+|---------|------|--------|
+| YouTube (yt-dlp) | Audio download | `downloader.py` |
+| iTunes Search API | Tags, artwork, canonical titles | `metadata.py` |
+| [LRCLIB](https://lrclib.net) | Synced lyrics (LRC) | `metadata.py` → `fetch_synced_lyrics()` |
+| Spotify (optional) | Playlist CSV via browser | `sources/spotify_browser.py` |
+
+Lyrics are community-provided through LRCLIB’s API; there is no API key. See [metadata-and-lyrics.md](metadata-and-lyrics.md).
+
+Administrative DB maintenance is **not** in `cli.py` — use `scripts/db_admin.py` ([admin-db.md](admin-db.md)).
 
 ---
 
@@ -144,7 +163,17 @@ CREATE INDEX idx_tracks_status    ON tracks(status);
 To keep playlists separate but structured:
 - Playlists are created under `MUSIC_DIR/playlist/<playlist_name>/`.
 - `get_collection_dir(name, is_playlist)` resolves folder paths dynamically based on collection type.
-- CLI subcommands (sync, bootstrap, status, remove) support the `-p`/`--playlist` flag, isolating DB queries by querying matching `is_playlist` values in the `artists` table.
+- CLI subcommands support `-p`/`--playlist`, filtering DB rows with `is_playlist = 1`.
+
+### Globally unique collection names
+
+`artists.name` is **UNIQUE** in SQLite. An artist and a playlist cannot share the same display name. `get_or_create_collection()` raises `CollectionNameConflictError` with a actionable message instead of a raw constraint error. Pick distinct names (e.g. `chill-spotify` for the playlist when an artist folder is already `chill`).
+
+### Optional playlist sources
+
+`pull-playlist` never imports Spotify code from `database.py` / `downloader.py`. Flow:
+
+`sources.spotify_browser` → `playlist_contract` → `playlist/<name>/playlist.csv` → existing `bootstrap` / `sync`.
 
 ### Reference-only Playlist Deduplication (Memory Cache)
 
@@ -171,7 +200,7 @@ If yt-dlp returns no result for punctuation-only titles (no alphanumeric charact
 | | `sync` | `re-embed` |
 |---|--------|------------|
 | Downloads | Yes (yt-dlp) | No |
-| Embed artist | Collection folder name | Artist from `query` (`Artist - Title`) |
+| Embed artist | Artist from track `query` (`parse_track_query` in `embed_track_task`) | Artist from `query` (`Artist - Title`) |
 | Parallelism | Download threads; embed serial | `--threads` on embed |
 | Artwork | Per track (cached per album in-process) | Same 1200×1200, cached per `collectionId` |
 | Status filter | `!= completed` | Any status with a file on disk |

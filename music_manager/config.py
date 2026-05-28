@@ -12,6 +12,7 @@ def setup_directories():
     os.makedirs(os.path.dirname(COOKIES_PATH), exist_ok=True)
 
 def load_spotify_credentials(env_path=".env"):
+    """Load SPOTIFY_CLIENT_ID/SECRET from .env. Reserved for future API use; pull-playlist uses browser session only."""
     if os.path.exists(env_path):
         load_dotenv(env_path, override=True)
     return {

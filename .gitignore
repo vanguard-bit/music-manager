@@ -10,3 +10,5 @@ music_manager.egg-info/
 outputs/
 songs/
 navidrome_*.csv
+.antigravitycli/
+.tmp

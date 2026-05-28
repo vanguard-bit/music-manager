@@ -6,6 +6,9 @@ from music_manager.metadata import (
     cleanup_track_artifacts,
     cleanup_artist_dir,
     _get_artist_collection_ids,
+    _pick_lyrics_from_results,
+    fetch_lyrics,
+    fetch_synced_lyrics,
     resolve_canonical_title,
     resolve_itunes_metadata,
     resolve_track_on_album,
@@ -61,7 +64,7 @@ def test_embed_m4a_metadata_uses_uncensored_tracklist_title(tmp_path):
 
     with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result), \
          patch("music_manager.metadata.fetch_bytes", return_value=b"jpeg"), \
-         patch("music_manager.metadata.fetch_synced_lyrics", return_value=None), \
+         patch("music_manager.metadata.fetch_lyrics", return_value=(None, None)), \
          patch("music_manager.metadata.MP4") as mock_mp4:
         mock_audio = MagicMock()
         mock_mp4.return_value = mock_audio
@@ -309,7 +312,7 @@ def test_embed_m4a_metadata_passes_album_to_resolver(tmp_path):
 
     with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result) as mock_resolve, \
          patch("music_manager.metadata.fetch_bytes", return_value=b"jpeg"), \
-         patch("music_manager.metadata.fetch_synced_lyrics", return_value=None), \
+         patch("music_manager.metadata.fetch_lyrics", return_value=(None, None)), \
          patch("music_manager.metadata.MP4") as mock_mp4:
         mock_mp4.return_value = MagicMock()
         embed_m4a_metadata(
@@ -400,7 +403,7 @@ def test_embed_m4a_metadata_logic(tmp_path):
 
     with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result), \
          patch("music_manager.metadata.fetch_bytes", return_value=b"jpeg"), \
-         patch("music_manager.metadata.fetch_synced_lyrics", return_value="[00:10.00] lyric"), \
+         patch("music_manager.metadata.fetch_lyrics", return_value=("[00:10.00] lyric", "synced")), \
          patch("music_manager.metadata.MP4") as mock_mp4:
         mock_audio = MagicMock()
         mock_mp4.return_value = mock_audio
@@ -575,7 +578,7 @@ def test_embed_m4a_metadata_writes_uniform_album_artist_and_album(tmp_path):
     }
 
     with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result), \
-         patch("music_manager.metadata.fetch_synced_lyrics", return_value=None), \
+         patch("music_manager.metadata.fetch_lyrics", return_value=(None, None)), \
          patch("music_manager.metadata.MP4") as mock_mp4:
         mock_audio = MagicMock()
         mock_mp4.return_value = mock_audio
@@ -655,7 +658,7 @@ def test_embed_m4a_metadata_uses_collection_release_date(tmp_path):
     }
 
     with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result), \
-         patch("music_manager.metadata.fetch_synced_lyrics", return_value=None), \
+         patch("music_manager.metadata.fetch_lyrics", return_value=(None, None)), \
          patch("music_manager.metadata.MP4") as mock_mp4:
         mock_audio = MagicMock()
         mock_mp4.return_value = mock_audio
@@ -704,7 +707,7 @@ def test_embed_m4a_metadata_prefers_sibling_album_year_when_outlier(tmp_path):
     }
 
     with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result), \
-         patch("music_manager.metadata.fetch_synced_lyrics", return_value=None), \
+         patch("music_manager.metadata.fetch_lyrics", return_value=(None, None)), \
          patch("music_manager.metadata.fetch_cover_for_match", return_value=None), \
          patch("music_manager.metadata.MP4", side_effect=fake_mp4):
         success, _ = embed_m4a_metadata(str(target), "Lana Del Rey", "Norman fucking Rockwell")
@@ -816,7 +819,7 @@ def test_embed_m4a_metadata_tracklist_fallback(tmp_path):
     audio_path.write_bytes(b"\x00" * 64)
 
     with patch("music_manager.metadata.resolve_itunes_metadata", return_value=None), \
-         patch("music_manager.metadata.fetch_synced_lyrics", return_value=None), \
+         patch("music_manager.metadata.fetch_lyrics", return_value=(None, None)), \
          patch("music_manager.metadata.MP4") as mock_mp4:
         mock_audio = MagicMock()
         mock_mp4.return_value = mock_audio
@@ -864,4 +867,135 @@ def test_search_itunes_matches_soundtrack_long_tracklist_title():
             )
     assert result is not None
     assert result["trackName"] == "Once Upon a Dream"
+
+
+def test_pick_lyrics_prefers_synced_over_plain():
+    results = [
+        {"plainLyrics": "plain first", "syncedLyrics": None},
+        {"plainLyrics": "ignored", "syncedLyrics": "[00:01.00] synced line"},
+    ]
+    text, source = _pick_lyrics_from_results(results)
+    assert source == "synced"
+    assert text == "[00:01.00] synced line"
+
+
+def test_pick_lyrics_synced_in_later_row_beats_earlier_plain():
+    results = [
+        {"plainLyrics": "plain only row", "syncedLyrics": None},
+        {"plainLyrics": "more plain", "syncedLyrics": "[00:05.00] late sync"},
+    ]
+    text, source = _pick_lyrics_from_results(results)
+    assert source == "synced"
+    assert "late sync" in text
+
+
+def test_pick_lyrics_plain_when_no_synced():
+    results = [
+        {"plainLyrics": "line one\nline two"},
+        {"plainLyrics": "other", "syncedLyrics": None},
+    ]
+    text, source = _pick_lyrics_from_results(results)
+    assert source == "plain"
+    assert "line one" in text
+
+
+def test_pick_lyrics_empty():
+    assert _pick_lyrics_from_results([]) == (None, None)
+    assert _pick_lyrics_from_results([{"name": "x"}]) == (None, None)
+
+
+def test_fetch_lyrics_structured_then_q_fallback():
+    with patch("music_manager.metadata._lrclib_search_results") as mock_search:
+        mock_search.side_effect = [
+            [{"plainLyrics": "plain"}],
+            [{"syncedLyrics": "[00:00.50] from fallback"}],
+        ]
+        text, source = fetch_lyrics("Artist", "Title", album="Album")
+    assert source == "plain"
+    assert text == "plain"
+
+    with patch("music_manager.metadata._lrclib_search_results", return_value=[]), \
+         patch("music_manager.metadata.fetch_json", return_value=[
+             {"syncedLyrics": "[00:00.50] from q"}
+         ]):
+        text, source = fetch_lyrics("Artist", "Title")
+    assert source == "synced"
+    assert "from q" in text
+
+
+def test_fetch_synced_lyrics_returns_only_synced():
+    with patch("music_manager.metadata.fetch_lyrics", return_value=("plain text", "plain")):
+        assert fetch_synced_lyrics("A", "T") is None
+    with patch(
+        "music_manager.metadata.fetch_lyrics",
+        return_value=("[00:01.00] hi", "synced"),
+    ):
+        assert fetch_synced_lyrics("A", "T") == "[00:01.00] hi"
+
+
+def test_embed_writes_lrc_only_for_synced_lyrics(tmp_path):
+    audio_path = tmp_path / "track.m4a"
+    audio_path.write_bytes(b"\x00" * 64)
+
+    itunes_result = {
+        "trackName": "Song",
+        "artistName": "Artist",
+        "collectionName": "Album",
+        "primaryGenreName": "Pop",
+        "releaseDate": "2020-01-01",
+        "trackNumber": 1,
+        "trackCount": 1,
+        "discNumber": 1,
+        "discCount": 1,
+        "collectionArtistName": "Artist",
+        "trackExplicitness": "notExplicit",
+    }
+
+    with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result), \
+         patch("music_manager.metadata.fetch_bytes", return_value=None), \
+         patch("music_manager.metadata.fetch_lyrics", return_value=("Hello\nWorld", "plain")), \
+         patch("music_manager.metadata.MP4") as mock_mp4:
+        mock_audio = MagicMock()
+        mock_mp4.return_value = mock_audio
+        success, final_path = embed_m4a_metadata(str(audio_path), "Artist", "Song")
+
+    assert success is True
+    assert final_path == str(tmp_path / "Song.m4a")
+    assert not (tmp_path / "Song.lrc").exists()
+    lyrics_calls = [
+        c for c in mock_audio.__setitem__.call_args_list
+        if c[0][0] == "\xa9lyr"
+    ]
+    assert lyrics_calls
+    assert lyrics_calls[0][0][1] == ["Hello\nWorld"]
+
+
+def test_embed_writes_lrc_for_synced_source(tmp_path):
+    audio_path = tmp_path / "track.m4a"
+    audio_path.write_bytes(b"\x00" * 64)
+
+    itunes_result = {
+        "trackName": "Song",
+        "artistName": "Artist",
+        "collectionName": "Album",
+        "primaryGenreName": "Pop",
+        "releaseDate": "2020-01-01",
+        "trackNumber": 1,
+        "trackCount": 1,
+        "discNumber": 1,
+        "discCount": 1,
+        "collectionArtistName": "Artist",
+        "trackExplicitness": "notExplicit",
+    }
+    lrc = "[00:12.00] synced lyric line\n"
+
+    with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result), \
+         patch("music_manager.metadata.fetch_bytes", return_value=None), \
+         patch("music_manager.metadata.fetch_lyrics", return_value=(lrc, "synced")), \
+         patch("music_manager.metadata.MP4") as mock_mp4:
+        mock_audio = MagicMock()
+        mock_mp4.return_value = mock_audio
+        embed_m4a_metadata(str(audio_path), "Artist", "Song")
+
+    assert (tmp_path / "Song.lrc").read_text(encoding="utf-8") == lrc
 

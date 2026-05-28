@@ -37,16 +37,30 @@ class TestBuildParser:
     def test_all_subcommands_recognized(self):
         from music_manager.cli import build_parser
         p = build_parser()
-        for cmd in ("sync", "bootstrap", "status", "list", "repair-paths", "re-embed", "export-m3u", "cleanup-playlist-links"):
+        for cmd in (
+            "sync", "bootstrap", "status", "list", "remove", "delete",
+            "repair-paths", "re-embed", "romanize-lrc", "romanize-embed",
+            "export-m3u", "cleanup-playlist-links", "pull-playlist",
+        ):
             extra = ["ArtistName"]
             if cmd == "list":
                 extra = []
-            elif cmd == "re-embed":
+            elif cmd == "romanize-embed":
+                extra = ["--dry-run"]
+            elif cmd in ("re-embed", "romanize-lrc"):
+                extra = ["ArtistName", "--all"]
+            elif cmd in ("remove", "delete"):
                 extra = ["ArtistName", "--all"]
             elif cmd == "export-m3u":
                 extra = ["PlaylistName"]
             elif cmd == "cleanup-playlist-links":
                 extra = ["PlaylistName", "--dry-run"]
+            elif cmd == "pull-playlist":
+                extra = [
+                    "PlaylistName",
+                    "--url", "https://open.spotify.com/playlist/example",
+                    "--browser", "firefox",
+                ]
             args = p.parse_args([cmd] + extra)
             assert args.command == cmd
 

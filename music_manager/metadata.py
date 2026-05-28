@@ -4,6 +4,7 @@ import os
 import re
 import urllib.parse
 import urllib.request
+from typing import Literal
 
 from mutagen.mp4 import MP4, MP4Cover
 
@@ -585,7 +586,7 @@ def _embed_tracklist_metadata(m4a_path, artist, title, album=None):
     canonical_title = title
     album_artist = _uniform_collection_artist(m4a_path, track_artist)
 
-    synced_lyrics = fetch_synced_lyrics(
+    lyrics_text, lyrics_source = fetch_lyrics(
         track_artist,
         canonical_title,
         album_to_use or None,
@@ -604,8 +605,8 @@ def _embed_tracklist_metadata(m4a_path, artist, title, album=None):
     audio[M4A_TAG_PRESET["albumartist"]] = [album_artist]
     audio[M4A_TAG_PRESET["explicit"]] = (2,)
 
-    if synced_lyrics:
-        audio[M4A_TAG_PRESET["lyrics"]] = [synced_lyrics]
+    if lyrics_text:
+        audio[M4A_TAG_PRESET["lyrics"]] = [lyrics_text]
 
     audio.save()
 
@@ -619,10 +620,10 @@ def _embed_tracklist_metadata(m4a_path, artist, title, album=None):
         os.rename(m4a_path, final_path)
         m4a_path = final_path
 
-    if synced_lyrics:
+    if lyrics_source == "synced":
         lrc_path = os.path.splitext(m4a_path)[0] + ".lrc"
         with open(lrc_path, "w", encoding="utf-8") as handle:
-            handle.write(synced_lyrics)
+            handle.write(lyrics_text)
 
     cleanup_track_artifacts(m4a_path)
     return True, m4a_path
@@ -663,7 +664,52 @@ def _infer_album_year_from_siblings(m4a_path, album_name):
     return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
 
 
-def fetch_synced_lyrics(artist, title, album=None):
+def embed_lyrics_only(m4a_path: str, lyrics_text: str) -> None:
+    """Write synced lyrics into the M4A without changing any other tag or the filename."""
+    if not os.path.isfile(m4a_path):
+        raise FileNotFoundError(f"Audio file not found: {m4a_path}")
+    if not lyrics_text or not lyrics_text.strip():
+        raise ValueError("Lyrics text is empty")
+
+    audio = MP4(m4a_path)
+    if audio.tags is None:
+        audio.add_tags()
+    audio[M4A_TAG_PRESET["lyrics"]] = [lyrics_text]
+    audio.save()
+
+
+def read_m4a_lyrics_tag(m4a_path: str) -> str | None:
+    """Read embedded \\xa9lyr text from an M4A, or None if missing/unreadable."""
+    if not os.path.isfile(m4a_path):
+        return None
+    try:
+        audio = MP4(m4a_path)
+    except Exception:
+        return None
+    values = audio.get(M4A_TAG_PRESET["lyrics"])
+    if not values:
+        return None
+    text = values[0] if isinstance(values, list) else values
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    return text or None
+
+
+def embed_lyrics_from_lrc_file(m4a_path: str, lrc_path: str | None = None) -> None:
+    """Embed lyrics from a sidecar .lrc next to the audio file (or an explicit path)."""
+    path = lrc_path or (os.path.splitext(m4a_path)[0] + ".lrc")
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"LRC file not found: {path}")
+    with open(path, encoding="utf-8") as handle:
+        embed_lyrics_only(m4a_path, handle.read())
+
+
+LyricsSource = Literal["synced", "plain"]
+
+
+def _lrclib_search_results(artist, title, album=None):
+    """LRCLIB search API; returns a list of result dicts (may be empty)."""
     params = {"track_name": title, "artist_name": artist}
     if album:
         params["album_name"] = album
@@ -672,14 +718,40 @@ def fetch_synced_lyrics(artist, title, album=None):
         results = fetch_json(url)
     except Exception:
         results = []
-
     if not isinstance(results, list):
-        results = []
+        return []
+    return results
 
+
+def _pick_lyrics_from_results(results) -> tuple[str | None, LyricsSource | None]:
+    """
+    Prefer synced LRC over plain text. Scan all results for any syncedLyrics
+    before accepting plainLyrics from an earlier row.
+    """
+    plain_fallback: str | None = None
     for result in results:
         synced = result.get("syncedLyrics")
         if synced:
-            return synced
+            return synced, "synced"
+        plain = result.get("plainLyrics")
+        if plain and plain_fallback is None:
+            plain_fallback = plain
+    if plain_fallback:
+        return plain_fallback, "plain"
+    return None, None
+
+
+def fetch_lyrics(
+    artist, title, album=None
+) -> tuple[str | None, LyricsSource | None]:
+    """
+    Fetch lyrics from LRCLIB: synced LRC first, else plain unsynced text.
+
+    Returns (text, source) where source is 'synced' or 'plain', or (None, None).
+    """
+    text, source = _pick_lyrics_from_results(_lrclib_search_results(artist, title, album))
+    if text:
+        return text, source
 
     fallback_url = "https://lrclib.net/api/search?" + urllib.parse.urlencode(
         {"q": f"{artist} {title}".strip()}
@@ -687,16 +759,18 @@ def fetch_synced_lyrics(artist, title, album=None):
     try:
         results = fetch_json(fallback_url)
     except Exception:
-        return None
+        return None, None
 
     if not isinstance(results, list):
-        results = []
+        return None, None
 
-    for result in results:
-        synced = result.get("syncedLyrics")
-        if synced:
-            return synced
-    return None
+    return _pick_lyrics_from_results(results)
+
+
+def fetch_synced_lyrics(artist, title, album=None):
+    """Return synced LRC only (legacy helper). Use fetch_lyrics() for plain fallback."""
+    text, source = fetch_lyrics(artist, title, album)
+    return text if source == "synced" else None
 
 
 def embed_m4a_metadata(m4a_path, artist, title, album=None):
@@ -715,7 +789,7 @@ def embed_m4a_metadata(m4a_path, artist, title, album=None):
     # Prioritize user-provided album name (e.g. from Spotify CSV) to keep album tags uniform
     album_to_use = album if album else match.get("collectionName", "")
     canonical_title = resolve_canonical_title(match["trackName"], title)
-    synced_lyrics = fetch_synced_lyrics(
+    lyrics_text, lyrics_source = fetch_lyrics(
         match.get("artistName", artist),
         canonical_title,
         album_to_use or None,
@@ -791,8 +865,8 @@ def embed_m4a_metadata(m4a_path, artist, title, album=None):
             MP4Cover(cover_data, imageformat=MP4Cover.FORMAT_JPEG)
         ]
 
-    if synced_lyrics:
-        audio[M4A_TAG_PRESET["lyrics"]] = [synced_lyrics]
+    if lyrics_text:
+        audio[M4A_TAG_PRESET["lyrics"]] = [lyrics_text]
 
     audio.save()
 
@@ -806,10 +880,10 @@ def embed_m4a_metadata(m4a_path, artist, title, album=None):
         os.rename(m4a_path, final_path)
         m4a_path = final_path
 
-    if synced_lyrics:
+    if lyrics_source == "synced":
         lrc_path = os.path.splitext(m4a_path)[0] + ".lrc"
         with open(lrc_path, "w", encoding="utf-8") as handle:
-            handle.write(synced_lyrics)
+            handle.write(lyrics_text)
 
     cleanup_track_artifacts(m4a_path)
     return True, m4a_path

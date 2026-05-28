@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
-from typing import Any, Optional, TypedDict
+from typing import Optional, TypedDict
 
 
 class TrackEntry(TypedDict):
@@ -74,8 +74,3 @@ def write_spotify_csv(entries: list[TrackEntry], csv_path: str) -> None:
                     "Album Name": entry.get("album") or "",
                 }
             )
-
-
-def entries_to_legacy_rows(entries: list[TrackEntry]) -> list[dict[str, Any]]:
-    """For tests or tools that expect plain dicts."""
-    return [dict(e) for e in entries]

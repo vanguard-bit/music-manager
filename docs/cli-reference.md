@@ -2,15 +2,70 @@
 
 Complete reference for all `music-manager` subcommands.
 
-Install the CLI with `pip install -e .` or `uv sync`, then run `music-manager <command> …`. Equivalent: `python main.py <command> …` from the project root.
+Install the CLI with `pip install -e .` (or `uv sync`), then run `music-manager <command> …`. Most commands are also available as `python main.py <command> …` from the project root. The interactive TUI is **`python main.py tui` only** (not registered as a `music-manager` subcommand).
+
+### Subcommands
+
+| Command | Purpose |
+|---------|---------|
+| `sync` | Bootstrap (sync mode) + download pending tracks |
+| `bootstrap` | Seed DB from tracklist without downloading |
+| `status` | Track counts per collection |
+| `list` | All artists and playlists in the DB |
+| `remove` | Remove DB rows; files untouched |
+| `delete` | Remove DB rows and delete files |
+| `repair-paths` | Rename files to canonical iTunes titles |
+| `re-embed` | Re-tag existing files (no yt-dlp) |
+| `romanize-lrc` | Romanize `.lrc` for one collection (rules or AI) |
+| `romanize-embed` | Library-wide AI romanize + lyrics-only M4A embed |
+| `export-m3u` | Write playlist `.m3u` + missing CSV |
+| `cleanup-playlist-links` | Delete legacy playlist-local audio |
+| `pull-playlist` | Fetch Spotify playlist → `playlist.csv` (optional extra) |
 
 ---
 
-## Global Options
+## Global behaviour
 
-For any subcommand that operates on an artist, you can pass the `-p` / `--playlist` flag to target a playlist instead. When `--playlist` is set:
-- The command targets `MUSIC_DIR/playlist/<name>/` instead of the regular artist directory `MUSIC_DIR/artist/<name>/`.
-- The database lookup isolates tracks matching `is_playlist = 1`.
+### `-p` / `--playlist`
+
+For subcommands that take a collection `name`, pass `-p` / `--playlist` to target a playlist:
+
+- Filesystem: `MUSIC_DIR/playlist/<name>/` instead of `MUSIC_DIR/artist/<name>/`
+- Database: rows where `is_playlist = 1`
+
+### Collection names (artist vs playlist)
+
+**Names are globally unique** across artists and playlists. You cannot have an artist `chill` and a playlist `chill` at the same time. If bootstrap or pull tries to create a conflicting name, you get a clear error — rename one side (e.g. playlist `chill-spotify`) or remove the empty duplicate DB row / folder.
+
+### Environment
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `MUSIC_DIR` | `/mnt/hdd/music` | Library root |
+| `DB_PATH` | `$MUSIC_DIR/music_manager.db` | SQLite database |
+
+Set both when pointing at production vs a test library.
+
+### Administrative DB cleanup
+
+For empty collection stubs, duplicate-name conflicts, or bulk DB-only track deletion, use the **separate** admin script (not part of `music-manager`):
+
+```bash
+python scripts/db_admin.py inspect
+python scripts/db_admin.py collection remove chill --artist --apply
+```
+
+Dry-run by default; dependency-ordered deletes; no `DROP TABLE` / schema changes. See [admin-db.md](admin-db.md).
+
+### Tab completion
+
+Requires argcomplete registration once per shell:
+
+```bash
+eval "$(register-python-argcomplete music-manager)"
+```
+
+Completes: subcommands, collection `name` (from disk + DB), `sync`/`pull-playlist` `--format`, browser flags (`chrome`, `firefox`, …). `pull-playlist` does not complete `--url` (arbitrary Spotify URLs).
 
 ---
 
@@ -29,6 +84,7 @@ python main.py sync <name> [-p] [--threads N] [--format FMT] [--cookies-from-bro
 | `--threads N` | `3` | Number of concurrent yt-dlp download threads |
 | `--format FMT` | `m4a` | Audio format passed to yt-dlp (`m4a`, `mp3`, `opus`, etc.) |
 | `--cookies-from-browser BROWSER` | — | Extract cookies from a live browser session (`firefox`, `chrome`, `brave`, etc.) |
+| `--no-sync-delete` | off | Only upsert tracklist rows — do not remove DB tracks (or delete files) missing from the tracklist |
 
 **What it does:**
 
@@ -76,6 +132,8 @@ python main.py bootstrap <name> [-p] [--no-sync-delete]
 **Default behaviour (sync mode):** Tracks in the DB but absent from the current CSV/TXT are deleted from the database. File deletion is shared-reference aware and skips paths still referenced by other rows.
 
 **With `--no-sync-delete`:** Only adds and updates — safe for incremental seeding when you don't want to clean up old entries or delete files.
+
+**Name conflicts:** Fails with a readable error if an artist (or playlist) with the same name already exists under the other type.
 
 **Examples:**
 
@@ -203,6 +261,8 @@ Opens the Rich terminal TUI. Group and display playlists and artists in separate
 python main.py tui
 ```
 
+> Not available as `music-manager tui` — use `main.py` or `from music_manager.tui import run_tui`.
+
 | Screen | Navigation |
 |--------|-----------|
 | Collections list | Continuously numbered across both Artists and Playlists. Type a number and press Enter; `q` to quit |
@@ -241,21 +301,116 @@ music-manager repair-paths "Chill Hits" -p --dry-run
 
 ---
 
+## `romanize-lrc` — Romanize sidecar `.lrc` (one collection)
+
+Converts native-script synced lyrics in **sidecar `.lrc` files** to Latin. **Does not** change M4A tags, filenames, or the database.
+
+See **[romanize-lyrics.md](romanize-lyrics.md)** for selection rules, AI marker, and Gemma concurrency.
+
+```
+music-manager romanize-lrc <name> [-p] (--all | --track TITLE [TITLE …])
+    [--method rules|ai] [--dry-run] [--backup] [--threads N] [--no-informal-hindi]
+```
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--method` | `rules` | `rules` = offline Aksharamukha/indic; `ai` = Gemma (`GEMINI_API_KEY`) |
+| `--dry-run` | off | Preview without writing |
+| `--backup` | off | `.lrc.bak` before first overwrite per file |
+| `--threads N` | `3` | Parallel workers (**rules only**; `--method ai` is always **1** concurrent request) |
+| `--no-informal-hindi` | off | Disable `tuma`→`tum` etc. (rules only) |
+
+**File selection (per track’s `.lrc`):**
+
+- Skip if **≤20%** of letters are Indic script (English, ASCII romanized, short Indic chorus).
+- Skip if already contains `[by:music-manager — AI-romanized; …]` (AI method only adds this marker).
+- Skip if no sidecar `.lrc` next to the audio file.
+
+**Gemma:** `--method ai` → **1** API request at a time, **1 request per song** (full file).
+
+**Examples:**
+
+```bash
+music-manager romanize-lrc "Pritam" --all --dry-run
+music-manager romanize-lrc "Pritam" --all --backup --method rules --threads 5
+music-manager romanize-lrc "Pritam" --track "Channa Mereya" --method ai --backup
+```
+
+Install: `pip install -e ".[romanize]"` or `".[romanize-ai]"`.
+
+---
+
+## `romanize-embed` — Library-wide AI romanize + lyrics-only embed
+
+Scans **`MUSIC_DIR`** for qualifying lyrics:
+
+- Sidecar **`.lrc`** (with matching `.m4a`), then  
+- **`.m4a`** with embedded plain lyrics and **no** sidecar `.lrc`
+
+Romanizes with Gemma, then:
+
+1. Writes/updates romanized `.lrc` (with AI disclaimer tag; plain sources get line-only text, no fake timestamps)  
+2. Embeds **only** `\xa9lyr` on the matching `.m4a` via `embed_lyrics_only()`  
+
+**Never** calls `re-embed` — no iTunes/LRCLIB, no tag clear, no rename.
+
+See **[romanize-lyrics.md](romanize-lyrics.md)** for the full workflow.
+
+```
+music-manager romanize-embed [--dry-run] [--backup] [--workers N] [--limit N]
+    [--min-indic-percent PCT] [--music-dir PATH] [--model ID]
+```
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--workers N` | **`2`** | **Max concurrent Gemma API requests** (semaphore) |
+| `--dry-run` | off | Scan/count/list only; no API, no writes |
+| `--backup` | off | `.lrc.bak` before first overwrite |
+| `--limit N` | none | Process at most N files (testing) |
+| `--min-indic-percent` | **`20`** | Process only if **>** PCT% of letters are Indic |
+| `--music-dir` | `$MUSIC_DIR` | Library root to scan |
+| `--model` | `gemma-4-31b-it` | Gemini model id |
+
+**Gemma concurrency (default):**
+
+| Setting | Value |
+|---------|--------|
+| Concurrent in-flight requests | **`2`** (`--workers 2`) |
+| Requests per song | **`1`** (entire `.lrc` in one `generateContent` call) |
+
+Example: 100 qualifying songs ≈ 100 API calls, ~2 running at once by default.
+
+Requires: `pip install -e ".[romanize-ai]"` and **`GEMINI_API_KEY`** (or `GOOGLE_API_KEY`). **Does not use ADC** — see [romanize-lyrics.md](romanize-lyrics.md#api-key-required-for-ai-commands).
+
+**Dry-run output** includes: `.lrc` / plain-in-M4A scan counts, `to process`, `from embedded plain lyrics`, `below threshold`, `already AI-marked`, `no .m4a`, `no lyrics tag`.
+
+**Examples:**
+
+```bash
+music-manager romanize-embed --dry-run
+music-manager romanize-embed --limit 5 --backup
+music-manager romanize-embed --backup --workers 2
+music-manager romanize-embed --workers 1 --min-indic-percent 25   # gentler on free tier
+```
+
+---
+
 ## `re-embed` — Re-embed metadata on existing files
 
 Re-fetches iTunes metadata and LRCLIB lyrics, writes M4A tags, renames to the canonical title, and updates the database. **Does not run yt-dlp** — use this when files are already on disk but untagged, failed embed, or have wrong tags.
 
 ```
-music-manager re-embed <name> [-p] (--all | --track TITLE [TITLE …]) [--threads N] [--dry-run]
+music-manager re-embed <name> [-p] (--all | --failed | --track TITLE [TITLE …]) [--threads N] [--dry-run]
 ```
 
-Exactly one of `--all` or `--track` is required.
+Exactly one of `--all`, `--failed`, or `--track` is required.
 
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `name` | required | Artist or playlist name |
 | `-p`, `--playlist` | off | Target a playlist instead of an artist |
 | `--all` | — | Re-embed every track in the collection |
+| `--failed` | — | Re-embed only `failed` tracks that still have a file on disk |
 | `--track TITLE …` | — | Re-embed tracks whose title or query contains any `TITLE` (case-insensitive). Pass multiple titles for a batch. |
 | `--threads N` | `3` | Concurrent embed workers (`1` = sequential) |
 | `--dry-run` | off | Show progress and counts without writing tags or DB changes |
@@ -265,7 +420,7 @@ Exactly one of `--all` or `--track` is required.
 1. Selects tracks from the database (`--all` or substring match on `--track`).
 2. Finds each `.m4a` in the collection folder (DB path or fuzzy filename match).
 3. Calls `resolve_itunes_metadata` using the **artist from the track query** (`Artist - Title`), not the folder name.
-4. Embeds tags, artwork (1200×1200, cached once per iTunes album), and synced lyrics.
+4. Embeds tags, artwork (1200×1200, cached once per iTunes album), and synced lyrics from [LRCLIB](https://lrclib.net) (see [metadata-and-lyrics.md](metadata-and-lyrics.md)).
 5. Sets `status = completed` on success or `failed` with a reason on failure.
 
 **Performance:**
@@ -336,3 +491,49 @@ music-manager cleanup-playlist-links <playlist-name> [--dry-run]
 **Safety:**
 - Validates completed playlist rows point to existing canonical files before deletion.
 - Removes files only from `playlist/<name>/` (never from artist folders).
+
+---
+
+## `pull-playlist` — Pull Spotify tracklist into `playlist.csv`
+
+Optional feature. Requires browser session deps:
+
+```bash
+pip install -e ".[spotify-browser]"
+```
+
+Fetches tracks via Spotify Pathfinder (browser cookies) and writes `MUSIC_DIR/playlist/<name>/playlist.csv`. Core `bootstrap` / `sync` then read that CSV like any other playlist export.
+
+```
+music-manager pull-playlist <name> --url SPOTIFY_URL --browser BROWSER [options]
+```
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `name` | required | Local playlist collection name (folder under `playlist/`) |
+| `--url` | required | Spotify playlist URL or ID |
+| `--browser` | required | Browser logged into Spotify (`firefox`, `chrome`, `brave`, `edge`, `opera`, `vivaldi`, `chromium`) |
+| `--require-album` | off | Fail if any track has no album (reject embed-page fallback without albums) |
+| `--bootstrap` | off | Run `bootstrap <name> -p` after writing CSV |
+| `--sync` | off | Run `bootstrap` then `sync <name> -p` |
+| `--threads N` | `3` | Passed to chained `sync` only |
+| `--format FMT` | `m4a` | Passed to chained `sync` only |
+| `--cookies-from-browser B` | — | YouTube cookies for chained `sync` only (not used for Spotify pull) |
+
+**Source order (in `sources/spotify_browser.py`):** Pathfinder GraphQL (albums) → embed page (no albums) → REST v1 (often rate-limited). Use `--require-album` when you need reliable album metadata for Navidrome/Symphonium grouping.
+
+**Examples:**
+
+```bash
+music-manager pull-playlist "Chill Hits" \
+  --url "https://open.spotify.com/playlist/…" \
+  --browser firefox
+
+# Pull + seed DB + download in one go
+music-manager pull-playlist "Chill Hits" \
+  --url "https://open.spotify.com/playlist/…" \
+  --browser firefox \
+  --sync --cookies-from-browser firefox
+```
+
+**Architecture:** [contracts/playlist-source.md](contracts/playlist-source.md) · **User guide:** [spotify-browser-pull.md](spotify-browser-pull.md)

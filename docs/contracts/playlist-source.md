@@ -1,7 +1,9 @@
 # Playlist source contract
 
 Optional commands (e.g. `pull-playlist`) fetch tracklists from external services.
-**Core music-manager must only depend on this contract**, not on Spotify/spotdl internals.
+**Core music-manager must only depend on this contract**, not on Spotify browser-fetch internals.
+
+**Implemented today:** `music_manager.sources.spotify_browser` via `pull-playlist`. There is no spotdl source module in this repository.
 
 ## Boundary
 
@@ -67,5 +69,9 @@ Track Name,Artist Name(s),Album Name
 
 - `--require-album`: fail if any row has empty album (avoids silent degrade).
 - Without it: warn when `missing_albums > 0` but still write CSV.
+
+## Collection naming
+
+The `name` argument is the **playlist collection name** (folder under `playlist/`). It must not equal an existing **artist** collection name in the database (`artists.name` is globally unique). Use a distinct name such as `my-playlist-spotify` when an artist folder already uses the same label.
 
 Core behaviour is unchanged if `pull-playlist` is never used.

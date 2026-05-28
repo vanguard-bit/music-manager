@@ -13,8 +13,9 @@ Subcommands
   remove    <name>   Remove specific tracks from the database (files on disk are untouched).
   delete    <name>   Remove specific tracks from the DB and delete files.
   repair-paths <name> Rename completed tracks to canonical titles and fix DB paths.
-  re-embed   <name>   Re-fetch iTunes metadata and embed tags into existing files
-                      (--all | --track …, --threads, --dry-run).
+  re-embed      <name>   Re-fetch iTunes metadata and embed tags into existing files
+  romanize-lrc  <name>   Romanize sidecar .lrc files (rules or AI); does not touch M4A tags
+  romanize-embed         Scan .lrc + plain M4A lyrics under MUSIC_DIR; AI romanize + lyrics-only embed
 """
 import argparse
 import sys
@@ -545,6 +546,251 @@ def cmd_repair_paths(args):
         _auto_export_playlist_m3u(artist, "repair-paths")
 
 
+def cmd_romanize_lrc(args):
+    """Romanize synced .lrc sidecars for a collection (offline rules or optional AI)."""
+    from rich.progress import (
+        BarColumn,
+        MofNCompleteColumn,
+        Progress,
+        SpinnerColumn,
+        TextColumn,
+        TimeElapsedColumn,
+    )
+
+    from music_manager.database import romanize_collection_lrc
+
+    artist = args.artist
+    is_playlist = getattr(args, "playlist", False)
+    coll_type = "playlist" if is_playlist else "artist"
+    method = args.method
+    mode = "dry run" if args.dry_run else f"romanize ({method})"
+    scope = "all tracks" if args.all else f"{len(args.track)} track selection(s)"
+    threads = 1 if method == "ai" else max(1, args.threads)
+
+    if method == "ai" and args.threads > 1:
+        console.print(
+            "[yellow]AI mode uses one request per song; --threads forced to 1.[/yellow]"
+        )
+
+    console.print(
+        f"\n[bold cyan]Romanizing .lrc files[/bold cyan] ({mode}, {scope}, "
+        f"{threads} worker{'s' if threads != 1 else ''}) "
+        f"for {coll_type}: [bold]{artist}[/bold]\n"
+    )
+
+    progress_lock = threading.Lock()
+
+    def on_progress(current, total, query, event):
+        with progress_lock:
+            if event == "init":
+                progress.update(task_id, total=total or 1)
+                return
+            label = query if len(query) <= 55 else query[:52] + "..."
+            if event == "start":
+                progress.update(task_id, completed=current - 1, description=label)
+            elif event in ("success", "fail", "skip"):
+                progress.update(task_id, completed=current, description=label)
+
+    try:
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=console,
+            transient=False,
+        ) as progress:
+            task_id = progress.add_task("Preparing…", total=1)
+            result = romanize_collection_lrc(
+                artist,
+                is_playlist=is_playlist,
+                track_fragments=args.track,
+                all_tracks=args.all,
+                method=method,
+                dry_run=args.dry_run,
+                backup=args.backup,
+                informal_hindi=not args.no_informal_hindi,
+                progress_callback=on_progress,
+                threads=threads,
+            )
+    except LookupError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        console.print("Run [bold]bootstrap[/bold] or [bold]sync[/bold] first.")
+        return
+    except FileNotFoundError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        return
+    except ImportError as exc:
+        console.print(f"[red]Missing dependency for romanize-lrc: {exc}[/red]")
+        if method == "rules":
+            console.print('Install with: [bold]pip install -e ".[romanize]"[/bold]')
+        else:
+            console.print(
+                'Install with: [bold]pip install -e ".[romanize-ai]"[/bold] '
+                "and set [bold]GEMINI_API_KEY[/bold]."
+            )
+        return
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return
+
+    if result["selected"] == 0:
+        console.print(
+            f"[yellow]No tracks matched the selection for {coll_type} '{artist}'.[/yellow]"
+        )
+        return
+
+    if result["failed"]:
+        fail_table = Table(
+            title="Romanize failures", box=box.SIMPLE_HEAD, header_style="bold red"
+        )
+        fail_table.add_column("Query", ratio=2)
+        fail_table.add_column("Reason", ratio=2)
+        for item in result["failed"]:
+            fail_table.add_row(item["query"], item["reason"])
+        console.print(fail_table)
+        console.print()
+
+    suffix = " (no changes written)" if args.dry_run else ""
+    console.print(
+        f"[bold green]✓ Romanize-lrc complete for '{artist}'.[/bold green]{suffix}  "
+        f"[dim]{result['romanized']} file(s) updated, "
+        f"{result['skipped']} skipped (already Latin/unchanged), "
+        f"{result['no_lrc']} without .lrc, "
+        f"{len(result['failed'])} failed.[/dim]"
+    )
+    if args.backup and not args.dry_run and result["romanized"]:
+        console.print("[dim]Backups: *.lrc.bak beside each updated file.[/dim]")
+    if result["failed"] and not args.dry_run:
+        sys.exit(1)
+
+
+def cmd_romanize_embed(args):
+    """Scan library .lrc files, AI-romanize non-Latin lyrics, embed lyrics tag only."""
+    import asyncio
+
+    from rich.progress import (
+        BarColumn,
+        MofNCompleteColumn,
+        Progress,
+        SpinnerColumn,
+        TextColumn,
+        TimeElapsedColumn,
+    )
+
+    from music_manager.config import MUSIC_DIR
+    from music_manager.lyrics_romanize_ai import DEFAULT_MODEL
+    from music_manager.lyrics_romanize_pipeline import (
+        discover_lrc_jobs,
+        run_romanize_embed_library,
+    )
+
+    music_dir = args.music_dir or MUSIC_DIR
+    workers = max(1, args.workers)
+    mode = "dry run" if args.dry_run else "romanize + embed"
+
+    min_ratio = args.min_indic_percent / 100.0
+    jobs_preview, discover_stats = discover_lrc_jobs(
+        music_dir, limit=args.limit, min_indic_ratio=min_ratio
+    )
+    console.print(
+        f"\n[bold cyan]Romanize-embed library[/bold cyan] ({mode}, {workers} workers)\n"
+        f"  Music dir: [bold]{music_dir}[/bold]\n"
+        f"  Indic letter threshold: [bold]>{args.min_indic_percent}%[/bold]\n"
+        f"  Scanned: {discover_stats['scanned_lrc']} .lrc, "
+        f"{discover_stats['scanned_m4a']} .m4a (no sidecar)  "
+        f"→  to process: [bold]{len(jobs_preview)}[/bold]\n"
+        f"  [dim]({discover_stats.get('from_m4a_tag', 0)} from embedded plain lyrics) "
+        f"below threshold: {discover_stats['below_indic_threshold']}, "
+        f"already AI-marked: {discover_stats['already_ai_marked']}, "
+        f"no .m4a: {discover_stats['no_m4a']}, "
+        f"no lyrics tag: {discover_stats.get('no_lyrics_tag', 0)}[/dim]\n"
+    )
+
+    if not jobs_preview:
+        console.print(
+            "[yellow]No qualifying .lrc or plain-in-M4A lyrics found to romanize.[/yellow]"
+        )
+        return
+
+    if args.dry_run and len(jobs_preview) <= 20:
+        for job in jobs_preview:
+            console.print(f"  [dim]would update[/dim] {job.label}")
+
+    progress_lock = threading.Lock()
+
+    def on_progress(current, total, label, event):
+        with progress_lock:
+            if event == "init":
+                progress.update(task_id, total=total or 1)
+                return
+            short = label if len(label) <= 55 else "…" + label[-52:]
+            progress.update(task_id, completed=current, description=short)
+
+    try:
+
+        async def _run():
+            return await run_romanize_embed_library(
+                music_dir=music_dir,
+                workers=workers,
+                model=args.model or DEFAULT_MODEL,
+                dry_run=args.dry_run,
+                backup=args.backup,
+                limit=args.limit,
+                min_indic_ratio=min_ratio,
+                progress_callback=on_progress,
+            )
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=console,
+            transient=False,
+        ) as progress:
+            task_id = progress.add_task("Starting…", total=len(jobs_preview))
+            result = asyncio.run(_run())
+    except ImportError as exc:
+        console.print(f"[red]Missing dependency: {exc}[/red]")
+        console.print(
+            'Install: [bold]pip install -e ".[romanize-ai]"[/bold]  '
+            "and set [bold]GEMINI_API_KEY[/bold]."
+        )
+        return
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return
+
+    if result["failed"]:
+        fail_table = Table(
+            title="Failures", box=box.SIMPLE_HEAD, header_style="bold red"
+        )
+        fail_table.add_column("File", ratio=2)
+        fail_table.add_column("Reason", ratio=2)
+        for item in result["failed"][:30]:
+            fail_table.add_row(item["label"], item["reason"])
+        console.print(fail_table)
+        if len(result["failed"]) > 30:
+            console.print(f"[dim]… and {len(result['failed']) - 30} more[/dim]")
+        console.print()
+
+    suffix = " (no changes written)" if args.dry_run else ""
+    updated = result["would_update"] if args.dry_run else result["updated"]
+    console.print(
+        f"[bold green]✓ Romanize-embed complete.[/bold green]{suffix}  "
+        f"[dim]{updated} updated "
+        f"({result.get('updated_lrc', 0)} .lrc, {result.get('updated_m4a_tag', 0)} plain-in-M4A), "
+        f"{result['skipped']} skipped, {len(result['failed'])} failed.[/dim]"
+    )
+    if args.backup and not args.dry_run and result["updated"]:
+        console.print("[dim]Backups: *.lrc.bak beside each updated file.[/dim]")
+    if result["failed"] and not args.dry_run:
+        sys.exit(1)
+
+
 def cmd_reembed(args):
     """Re-fetch iTunes metadata and embed tags into existing audio files."""
     from rich.progress import (
@@ -877,6 +1123,67 @@ def build_parser():
                            help="Concurrent embed workers (default: 3). Use 1 for sequential.")
 
     p_reembed.set_defaults(func=cmd_reembed)
+
+    # romanize-lrc
+    p_roman = subparsers.add_parser(
+        "romanize-lrc",
+        help="Romanize sidecar .lrc files to Latin (rules or AI). Does not change M4A tags.",
+    )
+    p_roman.add_argument("artist", help="Artist or playlist name.").completer = artist_completer
+    p_roman.add_argument("-p", "--playlist", action="store_true",
+                         help="Target a playlist instead of an artist.")
+    p_roman.add_argument("--dry-run", action="store_true",
+                         help="Preview which .lrc files would change.")
+    p_roman.add_argument("--backup", action="store_true",
+                         help="Write .lrc.bak before overwriting (first run only per file).")
+    p_roman.add_argument(
+        "--method",
+        choices=("rules", "ai"),
+        default="rules",
+        help="rules=Aksharamukha/indic (offline); ai=Gemma via GEMINI_API_KEY (default: rules).",
+    )
+    p_roman.add_argument(
+        "--no-informal-hindi",
+        action="store_true",
+        help="Disable informal Hindi tweaks when using --method rules.",
+    )
+    grp_roman = p_roman.add_mutually_exclusive_group(required=True)
+    grp_roman.add_argument("--all", action="store_true",
+                           help="Romanize .lrc for all tracks in the collection.")
+    grp_roman.add_argument("--track", nargs="+", metavar="TITLE",
+                           help="Romanize tracks whose title/query contains any TITLE.")
+    p_roman.add_argument("--threads", type=int, default=3, metavar="N",
+                         help="Parallel workers for --method rules (default: 3). Ignored for ai.")
+    p_roman.set_defaults(func=cmd_romanize_lrc)
+
+    # romanize-embed (library-wide AI + lyrics-only embed)
+    p_remb = subparsers.add_parser(
+        "romanize-embed",
+        help="Scan all .lrc under MUSIC_DIR; AI romanize non-Latin; embed lyrics tag only.",
+    )
+    p_remb.add_argument(
+        "--music-dir",
+        metavar="PATH",
+        help="Root to scan (default: MUSIC_DIR from config / .env).",
+    )
+    p_remb.add_argument("--dry-run", action="store_true",
+                        help="List matching files only; no API calls or writes.")
+    p_remb.add_argument("--backup", action="store_true",
+                        help="Write .lrc.bak before overwriting (once per file).")
+    p_remb.add_argument("--workers", type=int, default=2, metavar="N",
+                        help="Concurrent Gemma requests (default: 2; mind free-tier RPM).")
+    p_remb.add_argument("--limit", type=int, metavar="N",
+                        help="Process at most N files (for testing).")
+    p_remb.add_argument(
+        "--min-indic-percent",
+        type=float,
+        default=20.0,
+        metavar="PCT",
+        help="Only process files where more than PCT%% of letters are Indic script (default: 20).",
+    )
+    p_remb.add_argument("--model", default=None,
+                        help="Gemini model id (default: gemma-4-31b-it).")
+    p_remb.set_defaults(func=cmd_romanize_embed)
 
     # export-m3u
     p_export = subparsers.add_parser(

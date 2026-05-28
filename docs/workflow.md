@@ -21,6 +21,24 @@ Commands are shown as `music-manager …` (installed via `pip install -e .`). Yo
 11. [Re-embedding metadata on existing files](#11-re-embedding-metadata-on-existing-files)
 12. [Repairing file paths after embed](#12-repairing-file-paths-after-embed)
 13. [Album-aware metadata (Spotify CSV)](#13-album-aware-metadata-spotify-csv)
+14. [Pulling a Spotify playlist (`pull-playlist`)](#14-pulling-a-spotify-playlist-pull-playlist)
+15. [Collection names (artist vs playlist)](#15-collection-names-artist-vs-playlist)
+16. [Administrative database cleanup](#16-administrative-database-cleanup)
+17. [Where metadata and lyrics come from](#17-where-metadata-and-lyrics-come-from)
+
+---
+
+## Environment: production vs test library
+
+The CLI reads `MUSIC_DIR` and `DB_PATH` from the environment (or defaults in `config.py`). Your venv may default to a test tree while your real library lives elsewhere.
+
+```bash
+export MUSIC_DIR=/mnt/hdd/music
+export DB_PATH=/mnt/hdd/music/music_manager.db
+music-manager list
+```
+
+Always set these when working on the main library if your shell or venv points elsewhere.
 
 ---
 
@@ -199,7 +217,7 @@ A track ends up as `failed` when yt-dlp exits non-zero or metadata embedding fai
 **Retry failed embeds (file already downloaded):**
 
 ```bash
-music-manager re-embed "Sabrina Carpenter" --failed   # not a flag — use --all or --track
+music-manager re-embed "Sabrina Carpenter" --failed --threads 5
 music-manager re-embed "Sabrina Carpenter" --all --threads 5
 # Or target specific titles:
 music-manager re-embed "Sabrina Carpenter" --track "Problem Track"
@@ -326,6 +344,10 @@ When you trigger playlist sync:
 
 **Stale/Deprecated:** Old hardlink-based playlist audio copies under `playlist/<name>/*.m4a` are legacy behavior. Use `cleanup-playlist-links` to remove old playlist-local audio after migration.
 
+### Optional: pull tracklist from Spotify first
+
+If you use the browser pull module, see [§14](#14-pulling-a-spotify-playlist-pull-playlist). You can still use a manual Spotify CSV or `tracks.txt` without installing optional deps.
+
 ---
 
 ## 11. Re-embedding metadata on existing files
@@ -420,6 +442,105 @@ To ensure perfect grouping in apps like Navidrome and Symphonium, the resolver a
    Titles like `Once Upon a Dream - From "Maleficent" / Pop Version` normalize to the store title `Once Upon a Dream` for matching.
 7. **Bootstrapping Path Collision Prevention & Self-Healing**:
    To prevent multiple tracks in the database from mapping to the same physical file on disk (which previously caused tag-embedding collisions), the bootstrapper enforces a strict **1-to-1 track-to-file path constraint**. Any existing duplicate mappings are automatically self-healed, downgraded to `pending`, and downloaded to separate files on the next `sync` run.
+
+---
+
+## 14. Pulling a Spotify playlist (`pull-playlist`)
+
+**Goal:** Refresh `playlist/<name>/playlist.csv` from Spotify without manual export, then bootstrap/sync as usual.
+
+**Prerequisites:**
+
+1. Log into [open.spotify.com](https://open.spotify.com) in the browser you pass to `--browser`.
+2. Install optional deps: `pip install -e ".[spotify-browser]"`.
+3. Pick a playlist **collection name** that does not match an existing **artist** name (see [§15](#15-collection-names-artist-vs-playlist)).
+
+```bash
+export MUSIC_DIR=/mnt/hdd/music
+export DB_PATH=/mnt/hdd/music/music_manager.db
+
+music-manager pull-playlist "Chill Hits" \
+  --url "https://open.spotify.com/playlist/…" \
+  --browser firefox \
+  --require-album
+
+music-manager bootstrap "Chill Hits" -p
+music-manager sync "Chill Hits" -p --cookies-from-browser firefox
+```
+
+Or chain after pull:
+
+```bash
+music-manager pull-playlist "Chill Hits" \
+  --url "https://open.spotify.com/playlist/…" \
+  --browser firefox \
+  --sync --cookies-from-browser firefox
+```
+
+**Output:** `playlist/Chill Hits/playlist.csv` (Skiley-compatible columns). If albums are missing and you did not pass `--require-album`, the CLI warns — iTunes album grouping will be weaker.
+
+**When Spotify breaks:** Update only `music_manager/sources/spotify_browser.py`. Manual CSV in the playlist folder always works.
+
+Details: [spotify-browser-pull.md](spotify-browser-pull.md) · Contract: [contracts/playlist-source.md](contracts/playlist-source.md)
+
+---
+
+## 15. Collection names (artist vs playlist)
+
+Artist and playlist **display names share one namespace** in the database (`artists.name` is globally unique). You cannot register both an artist `chill` and a playlist `chill`.
+
+**Typical layouts:**
+
+| Intent | Artist folder | Playlist folder |
+|--------|---------------|-----------------|
+| Spotify playlist only | — | `playlist/chill/` |
+| Artist discography + separate playlist | `artist/chill/` (band) | `playlist/chill-spotify/` |
+
+**If bootstrap fails with a name conflict:**
+
+1. Remove the empty duplicate (e.g. stray `artist/chill/` with 0 tracks):
+   ```bash
+   sqlite3 "$DB_PATH" "DELETE FROM artists WHERE name='chill' AND is_playlist=0;"
+   rmdir "$MUSIC_DIR/artist/chill" 2>/dev/null || true
+   ```
+2. Or rename the playlist collection and folder (e.g. `chill-spotify`) and use that name in CLI commands.
+
+**Autocomplete note:** Tab completion lists folder names from both `artist/` and `playlist/`; it does not distinguish types. Always pass `-p` / `--playlist` when you mean a playlist.
+
+---
+
+## 16. Administrative database cleanup
+
+Use when the **main CLI** is not enough: empty collection stubs, duplicate `artists` rows for the same name, or bulk DB-only track removal. This is a **separate script** (not `music-manager`):
+
+```bash
+python scripts/db_admin.py inspect
+python scripts/db_admin.py collection remove chill --artist --apply
+```
+
+- Dry-run by default; `--apply` to mutate.
+- Deletes **track rows first**, then collection rows; never `DROP TABLE`.
+- Does **not** delete files on disk.
+
+Full reference: [admin-db.md](admin-db.md).
+
+Day-to-day DB-only track removal without admin tooling: `music-manager remove …` (files untouched).
+
+---
+
+## 17. Where metadata and lyrics come from
+
+| Piece | Source |
+|-------|--------|
+| Audio | YouTube (yt-dlp) |
+| Tags & album art | iTunes Search API |
+| Synced lyrics (`.lrc` + M4A tag) | **[LRCLIB](https://lrclib.net)** |
+
+Lyrics are **not** from Spotify or YouTube. After download, embed calls LRCLIB with artist/title (and album when known). If nothing is found, the track is still saved — just without lyrics.
+
+Details: [metadata-and-lyrics.md](metadata-and-lyrics.md).
+
+---
 
 ### Navidrome & Symphonium Naming Compliance
 

@@ -86,7 +86,7 @@ def test_upsert_preserves_album_when_bootstrap_passes_none(tmp_path):
          patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
          patch("music_manager.config.DB_PATH", str(test_db_path)):
 
-        from music_manager.database import bootstrap_artist, get_db_connection
+        from music_manager.database import bootstrap_collection, get_db_connection
 
         artist_dir = test_music_dir / "artist" / "Lana Del Rey"
         artist_dir.mkdir(parents=True)
@@ -95,10 +95,10 @@ def test_upsert_preserves_album_when_bootstrap_passes_none(tmp_path):
             "Summertime Sadness,Lana Del Rey,Born to Die\n",
             encoding="utf-8",
         )
-        bootstrap_artist("Lana Del Rey")
+        bootstrap_collection("Lana Del Rey")
 
         (artist_dir / "tracks.txt").write_text("Lana Del Rey - Summertime Sadness\n")
-        bootstrap_artist("Lana Del Rey")
+        bootstrap_collection("Lana Del Rey")
 
         with get_db_connection() as conn:
             cursor = conn.cursor()
@@ -175,7 +175,7 @@ def test_bootstrap_stores_album_from_csv(tmp_path):
          patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
          patch("music_manager.config.DB_PATH", str(test_db_path)):
 
-        from music_manager.database import bootstrap_artist, get_db_connection
+        from music_manager.database import bootstrap_collection, get_db_connection
 
         artist_dir = test_music_dir / "artist" / "Lana Del Rey"
         artist_dir.mkdir(parents=True)
@@ -185,7 +185,7 @@ def test_bootstrap_stores_album_from_csv(tmp_path):
             encoding="utf-8",
         )
 
-        bootstrap_artist("Lana Del Rey")
+        bootstrap_collection("Lana Del Rey")
 
         with get_db_connection() as conn:
             cursor = conn.cursor()
@@ -202,7 +202,7 @@ def test_bootstrap_reports_tracklist_duplicates(tmp_path):
          patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
          patch("music_manager.config.DB_PATH", str(test_db_path)):
 
-        from music_manager.database import bootstrap_artist, get_db_connection
+        from music_manager.database import bootstrap_collection, get_db_connection
 
         artist_dir = test_music_dir / "artist" / "Lana Del Rey"
         artist_dir.mkdir(parents=True)
@@ -212,7 +212,7 @@ def test_bootstrap_reports_tracklist_duplicates(tmp_path):
             "Lana Del Rey - Born To Die\n"
         )
 
-        result = bootstrap_artist("Lana Del Rey")
+        result = bootstrap_collection("Lana Del Rey")
 
         assert result["raw_count"] == 3
         assert result["upserted"] == 2
@@ -615,7 +615,7 @@ def test_crud_helpers(tmp_path):
             pending_after = get_pending_tracks(conn, artist_id)
             assert len(pending_after) == 0
 
-def test_bootstrap_artist(tmp_path):
+def test_bootstrap_collection(tmp_path):
     # Override config DB_PATH and MUSIC_DIR for isolation
     test_music_dir = tmp_path / "music"
     test_db_path = test_music_dir / "music_manager.db"
@@ -625,7 +625,7 @@ def test_bootstrap_artist(tmp_path):
          patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
          patch("music_manager.config.DB_PATH", str(test_db_path)):
          
-        from music_manager.database import init_db, get_db_connection, bootstrap_artist, get_pending_tracks
+        from music_manager.database import init_db, get_db_connection, bootstrap_collection, get_pending_tracks
         
         artist_dir = test_music_dir / "artist" / "Lana Del Rey"
         artist_dir.mkdir(parents=True)
@@ -637,7 +637,7 @@ def test_bootstrap_artist(tmp_path):
         # 1 song is present on disk, 1 is missing
         (artist_dir / "Born To Die.m4a").write_text("audio")
         
-        bootstrap_artist("Lana Del Rey")
+        bootstrap_collection("Lana Del Rey")
         
         with get_db_connection() as conn:
             # Assert 2 rows inserted
@@ -652,7 +652,7 @@ def test_bootstrap_artist(tmp_path):
             assert pending[0]["status"] == "pending"
 
 
-def test_bootstrap_artist_sync_delete(tmp_path):
+def test_bootstrap_collection_sync_delete(tmp_path):
     """Tracks removed from the tracklist are pruned when sync_delete=True."""
     test_music_dir = tmp_path / "music"
     test_db_path = test_music_dir / "music_manager.db"
@@ -662,14 +662,14 @@ def test_bootstrap_artist_sync_delete(tmp_path):
          patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
          patch("music_manager.config.DB_PATH", str(test_db_path)):
 
-        from music_manager.database import get_db_connection, bootstrap_artist
+        from music_manager.database import get_db_connection, bootstrap_collection
 
         artist_dir = test_music_dir / "artist" / "Lana Del Rey"
         artist_dir.mkdir(parents=True)
 
         tracks_txt = artist_dir / "tracks.txt"
         tracks_txt.write_text("Lana Del Rey - Born To Die\nLana Del Rey - Video Games\n")
-        bootstrap_artist("Lana Del Rey", sync_delete=False)
+        bootstrap_collection("Lana Del Rey", sync_delete=False)
 
         with get_db_connection() as conn:
             c = conn.cursor()
@@ -695,7 +695,7 @@ def test_bootstrap_artist_sync_delete(tmp_path):
 
         # Remove one song from the tracklist
         tracks_txt.write_text("Lana Del Rey - Born To Die\n")
-        result = bootstrap_artist("Lana Del Rey", sync_delete=True)
+        result = bootstrap_collection("Lana Del Rey", sync_delete=True)
 
         assert result["removed"] == 1
         assert result["upserted"] == 1
@@ -718,7 +718,7 @@ def test_bootstrap_artist_sync_delete(tmp_path):
             assert c.fetchone()["title"] == "Born To Die"
 
 
-def test_bootstrap_artist_no_sync_delete_preserves_stale(tmp_path):
+def test_bootstrap_collection_no_sync_delete_preserves_stale(tmp_path):
     """When sync_delete=False, tracks removed from the tracklist are kept in the DB."""
     test_music_dir = tmp_path / "music"
     test_db_path = test_music_dir / "music_manager.db"
@@ -728,18 +728,18 @@ def test_bootstrap_artist_no_sync_delete_preserves_stale(tmp_path):
          patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
          patch("music_manager.config.DB_PATH", str(test_db_path)):
 
-        from music_manager.database import get_db_connection, bootstrap_artist
+        from music_manager.database import get_db_connection, bootstrap_collection
 
         artist_dir = test_music_dir / "artist" / "Lana Del Rey"
         artist_dir.mkdir(parents=True)
 
         tracks_txt = artist_dir / "tracks.txt"
         tracks_txt.write_text("Lana Del Rey - Born To Die\nLana Del Rey - Video Games\n")
-        bootstrap_artist("Lana Del Rey", sync_delete=False)
+        bootstrap_collection("Lana Del Rey", sync_delete=False)
 
         # Remove one song — but run without sync_delete
         tracks_txt.write_text("Lana Del Rey - Born To Die\n")
-        result = bootstrap_artist("Lana Del Rey", sync_delete=False)
+        result = bootstrap_collection("Lana Del Rey", sync_delete=False)
 
         assert result["removed"] == 0
         with get_db_connection() as conn:
@@ -772,7 +772,7 @@ def test_bootstrap_preserves_completed_after_itunes_rename(tmp_path):
          patch("music_manager.config.MUSIC_DIR", str(test_music_dir)), \
          patch("music_manager.config.DB_PATH", str(test_db_path)):
 
-        from music_manager.database import get_db_connection, bootstrap_artist, get_or_create_artist, upsert_track
+        from music_manager.database import get_db_connection, bootstrap_collection, get_or_create_artist, upsert_track
 
         artist_dir = test_music_dir / "artist" / "Lana Del Rey"
         artist_dir.mkdir(parents=True)
@@ -781,7 +781,7 @@ def test_bootstrap_preserves_completed_after_itunes_rename(tmp_path):
         tracks_txt.write_text("Lana Del Rey - West Coast\n")
 
         # First bootstrap — no file yet, track is pending
-        bootstrap_artist("Lana Del Rey")
+        bootstrap_collection("Lana Del Rey")
         with get_db_connection() as conn:
             c = conn.cursor()
             c.execute("SELECT status FROM tracks")
@@ -819,7 +819,7 @@ def test_bootstrap_preserves_completed_after_itunes_rename(tmp_path):
 
         # bootstrap again — "west coast" won't match "summertime sadness..."
         # The DB-fallback must preserve completed + correct file_path
-        result = bootstrap_artist("Lana Del Rey")
+        result = bootstrap_collection("Lana Del Rey")
 
         with get_db_connection() as conn:
             c = conn.cursor()

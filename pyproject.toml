@@ -38,11 +38,22 @@ spotify-browser = [
     "pyotp>=2.9",
     "requests>=2.31",
 ]
+romanize = [
+    "indic-transliteration>=2.3",
+    "aksharamukha>=2.3",
+]
+romanize-ai = [
+    "indic-transliteration>=2.3",
+    "aksharamukha>=2.3",
+    "google-genai>=1.0",
+]
 dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
     "pyotp>=2.9",
     "requests>=2.31",
+    "indic-transliteration>=2.3",
+    "aksharamukha>=2.3",
 ]
 
 [project.scripts]

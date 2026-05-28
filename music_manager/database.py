@@ -601,7 +601,7 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
     }
 
 def bootstrap_artist(artist_name, sync_delete=False):
-    """Legacy wrapper for backwards-compatibility."""
+    """Deprecated: use bootstrap_collection(). Kept for external scripts."""
     return bootstrap_collection(artist_name, is_playlist=False, sync_delete=sync_delete)
 
 
@@ -896,6 +896,297 @@ def _tracks_match_selection(track, track_fragments, all_tracks=False, failed_onl
         fragment.lower() in title_lower or fragment.lower() in query_lower
         for fragment in track_fragments
     )
+
+
+def _resolve_sidecar_lrc_path(collection_dir, file_path, query, title):
+    """Return .lrc path beside the track's audio file, if it exists."""
+    audio_path = _resolve_source_audio_path(collection_dir, file_path, query, title)
+    if not audio_path:
+        return None
+    lrc_path = os.path.splitext(audio_path)[0] + ".lrc"
+    if os.path.isfile(lrc_path):
+        return lrc_path
+    return None
+
+
+def _romanize_one_lrc(
+    lrc_path,
+    *,
+    method="rules",
+    dry_run=False,
+    backup=False,
+    informal_hindi=True,
+):
+    """Romanize one .lrc file. Returns outcome dict."""
+    from music_manager.lyrics_romanize import (
+        has_ai_romanization_marker,
+        lrc_needs_romanization,
+        romanize_lrc_file,
+    )
+
+    try:
+        with open(lrc_path, encoding="utf-8") as handle:
+            original = handle.read()
+    except OSError as exc:
+        return {
+            "lrc_path": lrc_path,
+            "ok": False,
+            "reason": str(exc),
+            "modified": False,
+            "skipped": None,
+        }
+
+    if has_ai_romanization_marker(original):
+        return {
+            "lrc_path": lrc_path,
+            "ok": True,
+            "reason": None,
+            "modified": False,
+            "skipped": "already_ai_marked",
+        }
+
+    if not lrc_needs_romanization(original):
+        return {
+            "lrc_path": lrc_path,
+            "ok": True,
+            "reason": None,
+            "modified": False,
+            "skipped": "below_indic_threshold",
+        }
+
+    if dry_run:
+        preview = romanize_lrc_file(
+            lrc_path, dry_run=True, informal_hindi=informal_hindi
+        )
+        return {
+            "lrc_path": lrc_path,
+            "ok": True,
+            "reason": None,
+            "modified": preview.get("modified", False),
+            "skipped": None,
+            "changed_lines": preview.get("changed_lines", 0),
+        }
+
+    if backup:
+        backup_path = lrc_path + ".bak"
+        if not os.path.exists(backup_path):
+            import shutil
+
+            shutil.copy2(lrc_path, backup_path)
+
+    if method == "ai":
+        from music_manager.lyrics_romanize_ai import romanize_lrc_file_ai
+
+        result = romanize_lrc_file_ai(lrc_path, dry_run=False)
+        if result.get("skipped"):
+            return {
+                "lrc_path": lrc_path,
+                "ok": True,
+                "reason": None,
+                "modified": False,
+                "skipped": result["skipped"],
+            }
+        return {
+            "lrc_path": lrc_path,
+            "ok": True,
+            "reason": None,
+            "modified": result.get("modified", False),
+            "skipped": None,
+            "changed_lines": result.get("changed_lines", 0),
+        }
+
+    result = romanize_lrc_file(
+        lrc_path, in_place=True, dry_run=False, informal_hindi=informal_hindi
+    )
+    return {
+        "lrc_path": lrc_path,
+        "ok": True,
+        "reason": None,
+        "modified": result.get("modified", False),
+        "skipped": None,
+        "changed_lines": result.get("changed_lines", 0),
+    }
+
+
+def romanize_collection_lrc(
+    name,
+    is_playlist=False,
+    track_fragments=None,
+    all_tracks=False,
+    method="rules",
+    dry_run=False,
+    backup=False,
+    informal_hindi=True,
+    progress_callback=None,
+    threads=1,
+):
+    """Romanize sidecar .lrc files for tracks in a collection.
+
+    method: 'rules' (Aksharamukha/indic, offline) or 'ai' (Gemma via GEMINI_API_KEY).
+    progress_callback(current, total, label, event) — events: init, start, success, fail, skip
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import threading
+
+    def _report(current, total, label, event):
+        if progress_callback:
+            progress_callback(current, total, label, event)
+
+    init_db()
+    collection_dir = get_collection_dir(name, is_playlist=is_playlist)
+    if not os.path.isdir(collection_dir):
+        raise FileNotFoundError(f"Collection directory not found: {collection_dir}")
+
+    results = {
+        "selected": 0,
+        "romanized": 0,
+        "skipped": 0,
+        "no_lrc": 0,
+        "failed": [],
+    }
+
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id FROM artists WHERE name = ? AND is_playlist = ?",
+            (name, 1 if is_playlist else 0),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise LookupError(f"Collection '{name}' not found in the database.")
+
+        cursor.execute(
+            "SELECT id, query, title, album, file_path, status FROM tracks WHERE artist_id = ?",
+            (row["id"],),
+        )
+        tracks = cursor.fetchall()
+
+    selected = [
+        t for t in tracks
+        if _tracks_match_selection(t, track_fragments, all_tracks)
+    ]
+    results["selected"] = len(selected)
+
+    jobs: list[tuple[dict, str | None]] = []
+    for track in selected:
+        lrc_path = _resolve_sidecar_lrc_path(
+            collection_dir, track["file_path"], track["query"], track["title"]
+        )
+        jobs.append((track, lrc_path))
+
+    total = len(jobs)
+    _report(0, total, "", "init")
+
+    def _process(job):
+        track, lrc_path = job
+        label = track["query"]
+        if not lrc_path:
+            return {
+                "query": label,
+                "ok": True,
+                "event": "skip",
+                "skip_reason": "no_lrc",
+                "modified": False,
+            }
+        try:
+            outcome = _romanize_one_lrc(
+                lrc_path,
+                method=method,
+                dry_run=dry_run,
+                backup=backup,
+                informal_hindi=informal_hindi,
+            )
+        except Exception as exc:
+            return {
+                "query": label,
+                "ok": False,
+                "event": "fail",
+                "reason": str(exc),
+                "modified": False,
+            }
+        if outcome.get("skipped"):
+            return {
+                "query": label,
+                "ok": True,
+                "event": "skip",
+                "skip_reason": outcome["skipped"],
+                "modified": False,
+            }
+        if outcome.get("modified"):
+            return {
+                "query": label,
+                "ok": True,
+                "event": "success",
+                "modified": True,
+            }
+        return {
+            "query": label,
+            "ok": True,
+            "event": "skip",
+            "skip_reason": "unchanged",
+            "modified": False,
+        }
+
+    workers = max(1, threads)
+    use_parallel = workers > 1 and method == "rules" and not dry_run and total > 1
+
+    if not use_parallel:
+        for index, job in enumerate(jobs, 1):
+            track, lrc_path = job
+            _report(index, total, track["query"], "start")
+            item = _process(job)
+            if item["event"] == "fail":
+                results["failed"].append(
+                    {"query": item["query"], "reason": item.get("reason", "unknown")}
+                )
+                _report(index, total, item["query"], "fail")
+            elif item.get("skip_reason") == "no_lrc":
+                results["no_lrc"] += 1
+                _report(index, total, item["query"], "skip")
+            elif item.get("skip_reason"):
+                results["skipped"] += 1
+                _report(index, total, item["query"], "skip")
+            elif item.get("modified"):
+                results["romanized"] += 1
+                _report(index, total, item["query"], "success")
+            else:
+                results["skipped"] += 1
+                _report(index, total, item["query"], "skip")
+        return results
+
+    progress_lock = threading.Lock()
+    completed = 0
+
+    def _handle(item):
+        nonlocal completed
+        with progress_lock:
+            completed += 1
+            idx = completed
+        if item["event"] == "fail":
+            with progress_lock:
+                results["failed"].append(
+                    {"query": item["query"], "reason": item.get("reason", "unknown")}
+                )
+            _report(idx, total, item["query"], "fail")
+        elif item.get("skip_reason") == "no_lrc":
+            with progress_lock:
+                results["no_lrc"] += 1
+            _report(idx, total, item["query"], "skip")
+        elif item.get("modified"):
+            with progress_lock:
+                results["romanized"] += 1
+            _report(idx, total, item["query"], "success")
+        else:
+            with progress_lock:
+                results["skipped"] += 1
+            _report(idx, total, item["query"], "skip")
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_process, job) for job in jobs]
+        for future in as_completed(futures):
+            _handle(future.result())
+
+    return results
 
 
 def _reembed_one_track(track, collection_dir, dry_run):
