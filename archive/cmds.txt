@@ -1,2 +1,0 @@
-spotdl sync syncfile.spotdl --yt-dlp-args "--cookies ytcookies.txt"
-zip songs -r songs -x songs/ytcookies.txt songs/syncfile.spotdl 
