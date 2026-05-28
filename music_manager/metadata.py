@@ -585,21 +585,41 @@ def embed_m4a_metadata(m4a_path, artist, title, album=None):
         audio[M4A_TAG_PRESET["album"]] = [album_to_use]
 
     # Ensure Album Artist (aART) is character-for-character identical across all tracks in the collection
+    # We prioritize the parent folder name when under artist/ to guarantee Navidrome and Symphonium grouping.
+    uniform_fallback_artist = artist
+    grandparent_name = None
+    parent_name = None
+    try:
+        parent_dir = os.path.dirname(m4a_path)
+        parent_name = os.path.basename(parent_dir)
+        grandparent_name = os.path.basename(os.path.dirname(parent_dir))
+        if grandparent_name == "artist" and parent_name:
+            uniform_fallback_artist = parent_name
+    except Exception:
+        pass
+
     album_artist = match.get("collectionArtistName")
-    if not album_artist:
-        album_artist = artist  # Fallback to the uniform collection artist name (e.g. "Lana Del Rey")
+    if grandparent_name == "artist" and parent_name:
+        # Override with uniform artist to ensure no album splits under the artist folder
+        album_artist = uniform_fallback_artist
+    elif not album_artist:
+        album_artist = uniform_fallback_artist
+        
     audio[M4A_TAG_PRESET["albumartist"]] = [album_artist]
 
     genre = match.get("primaryGenreName", "")
     if genre:
         audio[M4A_TAG_PRESET["genre"]] = [genre]
 
-    # Ensure uniform Release Date across all tracks in the album (prefers collection-level release date)
+    # Ensure uniform Release Year across all tracks in the album (prefers collection-level release date)
     release_date = match.get("collectionReleaseDate")
     if not release_date:
         release_date = match.get("releaseDate", "")
     if release_date:
-        audio[M4A_TAG_PRESET["date"]] = [release_date.split("T")[0]]
+        # Extract only the year (first 4 characters of YYYY-MM-DD or split by dash/T)
+        year = release_date.split("T")[0].split("-")[0].strip()
+        if year:
+            audio[M4A_TAG_PRESET["date"]] = [year]
 
     track_num = match.get("trackNumber", 0)
     track_count = match.get("trackCount", 0)

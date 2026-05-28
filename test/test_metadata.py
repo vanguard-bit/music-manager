@@ -664,8 +664,8 @@ def test_embed_m4a_metadata_uses_collection_release_date(tmp_path):
         )
 
     assert success is True
-    # Verify that the release date written is the unified album-level date (2017-07-21) instead of the track date (2017-02-18)
-    mock_audio.__setitem__.assert_any_call("\xa9day", ["2017-07-21"])
+    # Verify that the release date written is the unified album-level year (2017) instead of the full date
+    mock_audio.__setitem__.assert_any_call("\xa9day", ["2017"])
 
 
 def test_clean_title_for_comparison():
