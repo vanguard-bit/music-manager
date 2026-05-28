@@ -329,6 +329,7 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
     files_lower_map = {f.lower(): f for f in files_in_dir}
 
     removed = 0
+    deleted_queries = set()
 
     with get_db_connection() as conn:
         # Wrap everything in a single SQLite transaction block
@@ -368,6 +369,7 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
                         [(row["id"],) for row in stale_to_delete],
                     )
                     removed = len(stale_to_delete)
+                    deleted_queries = {row["query"] for row in stale_to_delete}
 
             # ── Load existing completed rows (keyed by query) ───────────────
             # Used below to prevent downgrading tracks that were already
@@ -468,6 +470,51 @@ def bootstrap_collection(name, is_playlist=False, sync_delete=False):
 
                 payload["status"] = status
                 payload["file_path"] = file_path
+
+            # Pass 3: Auto-discover untracked physical files in the folder and register them in the DB
+            for f_lower, f_original in files_lower_map.items():
+                if f_lower.endswith(".m4a"):
+                    candidate_path = os.path.join(artist_dir, f_original)
+                    if candidate_path not in matched_files:
+                        # Auto-discover it: try reading actual Mutagen tags from the file
+                        try:
+                            from mutagen.mp4 import MP4
+                            audio = MP4(candidate_path)
+                            title = audio.get("\xa9nam", [None])[0]
+                            artist = audio.get("\xa9ART", [None])[0]
+                            album = audio.get("\xa9alb", [None])[0]
+                        except Exception:
+                            title, artist, album = None, None, None
+
+                        if not title:
+                            # Fallback to filename parsing
+                            stem = os.path.splitext(f_original)[0]
+                            if " - " in stem:
+                                artist_part, title_part = stem.split(" - ", 1)
+                                title = title_part.strip()
+                                artist = artist_part.strip()
+                            else:
+                                title = stem.strip()
+                                artist = name
+
+                        if not artist:
+                            artist = name
+
+                        query = f"{artist} - {title}"
+                        
+                        if query not in deleted_queries:
+                            # Register this discovered track in the SQLite database as completed
+                            upsert_track(
+                                conn,
+                                artist_id,
+                                None,
+                                query,
+                                title,
+                                "completed",
+                                candidate_path,
+                                album=album
+                            )
+                            matched_files.add(candidate_path)
 
             # Now perform all database upserts
             for payload in upsert_payloads:
