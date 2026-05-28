@@ -72,24 +72,34 @@ def strip_featuring(text):
     return text.strip()
 
 
+def clean_title_for_comparison(title):
+    if not title:
+        return ""
+    text = title.lower()
+    text = strip_featuring(text)
+    # Strip common remaster/year/deluxe/bonus/anniversary indicators in parentheses/brackets
+    text = re.sub(r"\s*[\(\[](remastered|remaster|deluxe|bonus|anniversary|studio|mono|stereo|re-recorded|re-record|original|unreleased|explicit|clean|edited|edit)\b.*?[\)\]]", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+\b(remastered|remaster|deluxe|bonus|anniversary|studio|mono|stereo|re-recorded|re-record|original|unreleased|explicit|clean|edited|edit)\b.*$", "", text, flags=re.IGNORECASE)
+    # Strip year numbers like 1999 or 2023
+    text = re.sub(r"\b(19|20)\d{2}\b", "", text)
+    return " ".join(normalize_for_match(text).split())
+
+
 def titles_match(raw_title1, raw_title2):
-    t1 = normalize_for_match(raw_title1)
-    t2 = normalize_for_match(raw_title2)
+    t1 = clean_title_for_comparison(raw_title1)
+    t2 = clean_title_for_comparison(raw_title2)
     if t1 == t2:
         return True
 
-    t1_clean = normalize_for_match(strip_featuring(raw_title1))
-    t2_clean = normalize_for_match(strip_featuring(raw_title2))
+    t1_clean = t1
+    t2_clean = t2
     if t1_clean == t2_clean and t1_clean:
         return True
     
     words1 = t1.split()
     words2 = t2.split()
     if len(words1) != len(words2):
-        words1 = t1_clean.split()
-        words2 = t2_clean.split()
-        if len(words1) != len(words2):
-            return False
+        return False
         
     for w1, w2 in zip(words1, words2):
         if w1 == w2:
@@ -416,21 +426,25 @@ def search_itunes(artist, title):
             return result
 
     # 2. Second Pass: Try substring match of normalized titles (excluding remixes)
-    title_norm = normalize_for_match(title)
+    title_norm = clean_title_for_comparison(title)
     for result in results:
         track_name = result.get("trackName", "")
-        track_name_norm = normalize_for_match(track_name)
+        track_name_norm = clean_title_for_comparison(track_name)
         if "remix" in track_name.lower() or "radio edit" in track_name.lower():
             continue
-        if title_norm in track_name_norm or track_name_norm in title_norm:
-            return result
+        if title_norm and track_name_norm:
+            # Expected title should be a substring of candidate title, e.g. "Art Deco" in "Art Deco (Parov Stelar version)"
+            # But NOT the other way around: "Love" (candidate) should NOT match "Love song" (expected)
+            if title_norm in track_name_norm:
+                return result
 
     # 3. Third Pass: Substring match including remixes
     for result in results:
         track_name = result.get("trackName", "")
-        track_name_norm = normalize_for_match(track_name)
-        if title_norm in track_name_norm or track_name_norm in title_norm:
-            return result
+        track_name_norm = clean_title_for_comparison(track_name)
+        if title_norm and track_name_norm:
+            if title_norm in track_name_norm:
+                return result
 
     # 4. Fallback Pass: Deep Artist Lookup for Censored Keywords
     fallback_match = _resolve_censored_track_fallback(artist, title)

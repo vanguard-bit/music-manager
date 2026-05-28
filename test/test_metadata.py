@@ -589,3 +589,132 @@ def test_embed_m4a_metadata_writes_uniform_album_artist_and_album(tmp_path):
     mock_audio.__setitem__.assert_any_call("\xa9alb", ["Lust for Life"])
     # Verify that Album Artist (aART) is set to uniform "Lana Del Rey" instead of track featured artists
     mock_audio.__setitem__.assert_any_call("aART", ["Lana Del Rey"])
+
+
+def test_resolve_track_on_album_injects_collection_details():
+    resolve_track_on_album.cache_clear()
+    from music_manager.metadata import _search_album_collections, _get_album_tracks
+
+    _search_album_collections.cache_clear()
+    _get_album_tracks.cache_clear()
+
+    album_collection = {
+        "wrapperType": "collection",
+        "collectionId": 777,
+        "collectionName": "Lust for Life",
+        "artistName": "Lana Del Rey",
+        "releaseDate": "2017-07-21T07:00:00Z",
+        "trackCount": 16,
+    }
+    track_item = {
+        "wrapperType": "track",
+        "kind": "song",
+        "trackName": "Heroin",
+        "artistName": "Lana Del Rey",
+        "collectionName": "Lust For Life (Censored)",
+        "releaseDate": "2017-07-21T12:00:00Z",
+    }
+
+    with patch(
+        "music_manager.metadata._search_album_collections",
+        return_value=(album_collection,),
+    ), patch(
+        "music_manager.metadata._get_album_tracks",
+        return_value=(album_collection, track_item),
+    ):
+        result = resolve_track_on_album("Lana Del Rey", "Lust for Life", "Heroin")
+
+    assert result is not None
+    # Assert album name has been unified to collection's capitalization
+    assert result["collectionName"] == "Lust for Life"
+    # Assert collection release date has been injected successfully
+    assert result["collectionReleaseDate"] == "2017-07-21T07:00:00Z"
+
+
+def test_embed_m4a_metadata_uses_collection_release_date(tmp_path):
+    audio_path = tmp_path / "song.m4a"
+    audio_path.write_bytes(b"\x00" * 64)
+
+    itunes_result = {
+        "trackName": "Love",
+        "artistName": "Lana Del Rey",
+        "collectionName": "Lust for Life",
+        "releaseDate": "2017-02-18T12:00:00Z",  # Track-level date (single release)
+        "collectionReleaseDate": "2017-07-21T07:00:00Z",  # Album-level date
+        "trackNumber": 1,
+        "trackCount": 16,
+        "discNumber": 1,
+        "discCount": 1,
+        "copyright": "Interscope",
+        "trackExplicitness": "notExplicit",
+        "trackViewUrl": "https://music.apple.com/track/1",
+        "artworkUrl100": "",
+    }
+
+    with patch("music_manager.metadata.resolve_itunes_metadata", return_value=itunes_result), \
+         patch("music_manager.metadata.fetch_synced_lyrics", return_value=None), \
+         patch("music_manager.metadata.MP4") as mock_mp4:
+        mock_audio = MagicMock()
+        mock_mp4.return_value = mock_audio
+
+        success, final_path = embed_m4a_metadata(
+            str(audio_path),
+            "Lana Del Rey",
+            "Love",
+        )
+
+    assert success is True
+    # Verify that the release date written is the unified album-level date (2017-07-21) instead of the track date (2017-02-18)
+    mock_audio.__setitem__.assert_any_call("\xa9day", ["2017-07-21"])
+
+
+def test_clean_title_for_comparison():
+    from music_manager.metadata import clean_title_for_comparison
+    # Strip remasters and years
+    assert clean_title_for_comparison("Blue Jeans - Remastered 2011") == "blue jeans"
+    assert clean_title_for_comparison("Blue Jeans (2012 Remaster)") == "blue jeans"
+    # Keep remixes and sped up versions
+    assert clean_title_for_comparison("Summertime Sadness - Sped Up") == "summertime sadness sped up"
+    assert clean_title_for_comparison("Say Yes To Heaven - Dot Major Remix") == "say yes to heaven dot major remix"
+    # Clean up standard characters
+    assert clean_title_for_comparison("Love song") == "love song"
+    assert clean_title_for_comparison("Love") == "love"
+
+
+def test_search_itunes_substring_safety():
+    search_itunes.cache_clear()
+    with patch("music_manager.metadata.fetch_json") as mock_fetch:
+        # Mock search results returning "Love" on iTunes when searching for "Love song"
+        mock_fetch.return_value = {
+            "results": [
+                {
+                    "trackName": "Love",
+                    "artistName": "Lana Del Rey",
+                    "collectionName": "Lust for Life",
+                }
+            ]
+        }
+        with patch("music_manager.metadata._get_artist_collection_ids", return_value=()):
+            # "Love" should NOT match "Love song" because of strict substring safety
+            res1 = search_itunes("Lana Del Rey", "Love song")
+            assert res1 is None
+
+            # "Love" should NOT match "Fuck it I love you"
+            res2 = search_itunes("Lana Del Rey", "Fuck it I love you")
+            assert res2 is None
+
+        # Mock search results returning "Say Yes To Heaven" on iTunes when searching for remix
+        mock_fetch.return_value = {
+            "results": [
+                {
+                    "trackName": "Say Yes To Heaven",
+                    "artistName": "Lana Del Rey",
+                    "collectionName": "Say Yes To Heaven - Single",
+                }
+            ]
+        }
+        with patch("music_manager.metadata._get_artist_collection_ids", return_value=()):
+            # "Say Yes To Heaven" (original) should NOT match "Say Yes To Heaven - Dot Major Remix"
+            res3 = search_itunes("Lana Del Rey", "Say Yes To Heaven - Dot Major Remix")
+            assert res3 is None
+
