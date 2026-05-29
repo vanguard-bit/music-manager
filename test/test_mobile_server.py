@@ -1,0 +1,138 @@
+import json
+from unittest.mock import patch, MagicMock
+from http.server import BaseHTTPRequestHandler
+import pytest
+
+# We import MobileHTTPHandler, get_network_ips, start_listeners, and execute_sync_pipeline
+# from music_manager.mobile_server when they are implemented.
+from music_manager.mobile_server import (
+    MobileHTTPHandler,
+    get_network_ips,
+    start_listeners,
+    execute_sync_pipeline
+)
+
+def test_get_home_page():
+    with patch("music_manager.mobile_server.INDEX_HTML", "<html>HTML</html>"):
+        handler = MagicMock()
+        handler.path = "/"
+        handler.command = "GET"
+        MobileHTTPHandler.do_GET(handler)
+        handler.send_response.assert_called_with(200)
+
+def test_api_download_validation():
+    handler = MagicMock()
+    handler.path = "/api/download"
+    handler.command = "POST"
+    handler.rfile.read.return_value = b"{}"
+    handler.headers = {"Content-Length": "2"}
+    MobileHTTPHandler.do_POST(handler)
+    handler.send_response.assert_called_with(400)
+
+def test_get_network_ips():
+    with patch("socket.socket") as mock_socket, \
+         patch("socket.getaddrinfo") as mock_getaddrinfo, \
+         patch("socket.gethostname") as mock_gethostname:
+        
+        # Mock eth0 IP resolution
+        mock_instance = MagicMock()
+        mock_instance.getsockname.return_value = ("192.168.1.50", 12345)
+        mock_socket.return_value = mock_instance
+        
+        # Mock hostname
+        mock_gethostname.return_value = "my-test-host"
+        
+        # Mock getaddrinfo to return tailscale and other IPs
+        mock_getaddrinfo.return_value = [
+            (None, None, None, None, ("100.65.10.20", 0)), # Tailscale CGNAT
+            (None, None, None, None, ("127.0.0.1", 0)),
+            (None, None, None, None, ("192.168.1.50", 0)),
+            (None, None, None, None, ("8.8.8.8", 0)), # Outside CGNAT but shouldn't match Tailscale pattern
+        ]
+        
+        ips = get_network_ips()
+        assert "127.0.0.1" in ips
+        assert "192.168.1.50" in ips
+        assert "100.65.10.20" in ips
+        assert "8.8.8.8" not in ips
+
+def test_execute_sync_pipeline_playlist_missing_no_create(tmp_path):
+    with patch("music_manager.mobile_server.MUSIC_DIR", str(tmp_path)):
+        ok, reason = execute_sync_pipeline(
+            title="Video Games",
+            artist="Lana Del Rey",
+            album="Born to Die",
+            playlist="Chill Hits",
+            create_playlist=False
+        )
+        assert ok is False
+        assert "does not exist" in reason
+
+def test_execute_sync_pipeline_playlist_create_and_sync(tmp_path):
+    with patch("music_manager.mobile_server.MUSIC_DIR", str(tmp_path)), \
+         patch("subprocess.run") as mock_run:
+        
+        mock_run.return_value = MagicMock(returncode=0)
+        
+        ok, reason = execute_sync_pipeline(
+            title="Video Games",
+            artist="Lana Del Rey",
+            album="Born to Die",
+            playlist="Chill Hits",
+            create_playlist=True
+        )
+        
+        assert ok is True
+        # Verify directory was created and CSV contains track
+        csv_path = tmp_path / "playlist" / "Chill Hits" / "playlist.csv"
+        assert csv_path.exists()
+        with open(csv_path, "r", encoding="utf-8") as f:
+            lines = f.read()
+            assert "Video Games" in lines
+            assert "Lana Del Rey" in lines
+
+def test_execute_sync_pipeline_artist_tracks_and_sync(tmp_path):
+    with patch("music_manager.mobile_server.MUSIC_DIR", str(tmp_path)), \
+         patch("subprocess.run") as mock_run:
+        
+        mock_run.return_value = MagicMock(returncode=0)
+        
+        ok, reason = execute_sync_pipeline(
+            title="Willow",
+            artist="Taylor Swift",
+            album="Evermore",
+            playlist=None,
+            create_playlist=False
+        )
+        
+        assert ok is True
+        csv_path = tmp_path / "artist" / "Taylor Swift" / "tracks.csv"
+        assert csv_path.exists()
+
+def test_execute_sync_pipeline_non_zero_exit(tmp_path):
+    with patch("music_manager.mobile_server.MUSIC_DIR", str(tmp_path)), \
+         patch("subprocess.run") as mock_run:
+        
+        mock_run.return_value = MagicMock(returncode=1, stderr="Error: Rate limited", stdout="")
+        
+        ok, reason = execute_sync_pipeline(
+            title="Willow",
+            artist="Taylor Swift",
+            album="Evermore",
+            playlist=None,
+            create_playlist=False
+        )
+        
+        assert ok is False
+        assert reason == "Error: Rate limited"
+
+def test_start_script_importable():
+    import sys
+    import os
+    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    if root_dir not in sys.path:
+        sys.path.insert(0, root_dir)
+    from scripts.start_mobile_server import main
+    assert main is not None
+
+

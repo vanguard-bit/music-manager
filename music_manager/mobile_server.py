@@ -1,0 +1,352 @@
+import os
+import csv
+import json
+import socket
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from music_manager.config import MUSIC_DIR
+from music_manager.sources.csv_appender import append_track_to_csv
+
+INDEX_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Music Manager Mobile</title>
+    <style>
+        :root {
+            --bg: #121214;
+            --card: #1a1a1e;
+            --text: #e1e1e6;
+            --dim: #8d8d99;
+            --primary: #00b37e;
+            --primary-hover: #00875f;
+            --error: #f75a68;
+            --border: #29292e;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            background-color: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            min-height: 100vh;
+            padding: 20px;
+        }
+        .container {
+            width: 100%;
+            max-width: 480px;
+            background-color: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 24px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.5);
+            margin-top: 20px;
+        }
+        h1 { font-size: 1.5rem; margin-bottom: 20px; text-align: center; color: var(--text); }
+        .field { margin-bottom: 16px; }
+        label { display: block; margin-bottom: 6px; font-size: 0.875rem; color: var(--dim); }
+        input[type="text"] {
+            width: 100%;
+            padding: 12px;
+            background-color: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            color: var(--text);
+            font-size: 1rem;
+            outline: none;
+        }
+        input[type="text"]:focus { border-color: var(--primary); }
+        .checkbox-field {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 20px;
+            cursor: pointer;
+            font-size: 0.9rem;
+            user-select: none;
+        }
+        input[type="checkbox"] {
+            width: 18px;
+            height: 18px;
+            accent-color: var(--primary);
+            cursor: pointer;
+        }
+        button {
+            width: 100%;
+            padding: 14px;
+            background-color: var(--primary);
+            border: none;
+            border-radius: 6px;
+            color: #fff;
+            font-size: 1rem;
+            font-weight: bold;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+        button:hover { background-color: var(--primary-hover); }
+        button:disabled { background-color: var(--border); color: var(--dim); cursor: not-allowed; }
+        .status {
+            margin-top: 20px;
+            padding: 12px;
+            border-radius: 6px;
+            display: none;
+            font-size: 0.95rem;
+            line-height: 1.4;
+        }
+        .status.loading {
+            background-color: var(--border);
+            color: var(--text);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+        }
+        .status.success { background-color: rgba(0, 179, 126, 0.15); color: #04d361; border: 1px solid #00b37e; }
+        .status.error { background-color: rgba(247, 90, 104, 0.15); color: #f75a68; border: 1px solid var(--error); }
+        .spinner {
+            width: 16px;
+            height: 16px;
+            border: 2px solid var(--dim);
+            border-top-color: var(--text);
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Music Manager Mobile</h1>
+        <form id="downloadForm">
+            <div class="field">
+                <label for="title">Song Title *</label>
+                <input type="text" id="title" required placeholder="e.g. Video Games">
+            </div>
+            <div class="field">
+                <label for="artist">Artist Name *</label>
+                <input type="text" id="artist" required placeholder="e.g. Lana Del Rey">
+            </div>
+            <div class="field">
+                <label for="album">Album Name (Optional)</label>
+                <input type="text" id="album" placeholder="e.g. Born to Die">
+            </div>
+            <div class="field">
+                <label for="playlist">Playlist Name (Optional)</label>
+                <input type="text" id="playlist" placeholder="e.g. Chill Hits">
+            </div>
+            <div class="checkbox-field" id="checkboxWrapper" style="display: none;">
+                <input type="checkbox" id="create_playlist">
+                <label for="create_playlist" style="display: inline; margin: 0;">Create playlist if it does not exist</label>
+            </div>
+            <button type="submit" id="submitBtn">Sync & Download</button>
+        </form>
+        <div id="statusBox" class="status"></div>
+    </div>
+    <script>
+        const form = document.getElementById('downloadForm');
+        const playlistInput = document.getElementById('playlist');
+        const checkboxWrapper = document.getElementById('checkboxWrapper');
+        const statusBox = document.getElementById('statusBox');
+        const submitBtn = document.getElementById('submitBtn');
+
+        playlistInput.addEventListener('input', () => {
+            checkboxWrapper.style.display = playlistInput.value.trim() ? 'flex' : 'none';
+        });
+
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            statusBox.className = 'status loading';
+            statusBox.style.display = 'flex';
+            statusBox.innerHTML = '<div class="spinner"></div> Syncing & Downloading track...';
+            submitBtn.disabled = true;
+
+            const payload = {
+                title: document.getElementById('title').value.trim(),
+                artist: document.getElementById('artist').value.trim(),
+                album: document.getElementById('album').value.trim(),
+                playlist: playlistInput.value.trim(),
+                create_playlist: document.getElementById('create_playlist').checked
+            };
+
+            try {
+                const res = await fetch('/api/download', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                if (res.ok && data.ok) {
+                    statusBox.className = 'status success';
+                    statusBox.textContent = `✓ "${payload.title}" successfully synced and downloaded!`;
+                    form.reset();
+                    checkboxWrapper.style.display = 'none';
+                } else {
+                    statusBox.className = 'status error';
+                    statusBox.textContent = `✗ Failed: ${data.reason || 'Unknown error'}`;
+                }
+            } catch (err) {
+                statusBox.className = 'status error';
+                statusBox.textContent = '✗ Network error connecting to the server.';
+            } finally {
+                submitBtn.disabled = false;
+            }
+        });
+    </script>
+</body>
+</html>
+"""
+
+class MobileHTTPHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        # Suppress logging to keep output clean
+        pass
+
+    def do_GET(self):
+        if self.path == "/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(INDEX_HTML.encode("utf-8"))
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        if self.path == "/api/download":
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length)
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except Exception:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "reason": "Invalid JSON payload"}).encode("utf-8"))
+                return
+
+            title = data.get("title", "").strip()
+            artist = data.get("artist", "").strip()
+            album = data.get("album", "").strip() or None
+            playlist = data.get("playlist", "").strip() or None
+            create_playlist = bool(data.get("create_playlist", False))
+
+            if not title or not artist:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "reason": "Title and Artist Name are required."}).encode("utf-8"))
+                return
+
+            ok, reason = execute_sync_pipeline(title, artist, album, playlist, create_playlist)
+            if ok:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True, "message": "Downloaded successfully"}).encode("utf-8"))
+            else:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "reason": reason}).encode("utf-8"))
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+def execute_sync_pipeline(title: str, artist: str, album: str | None, playlist: str | None, create_playlist: bool) -> tuple[bool, str]:
+    if playlist:
+        playlist_dir = os.path.join(MUSIC_DIR, "playlist", playlist)
+        if not os.path.isdir(playlist_dir):
+            if not create_playlist:
+                return False, f"Playlist '{playlist}' does not exist. Please check the 'Create new playlist' box first."
+            os.makedirs(playlist_dir, exist_ok=True)
+        csv_path = os.path.join(playlist_dir, "playlist.csv")
+    else:
+        artist_dir = os.path.join(MUSIC_DIR, "artist", artist)
+        os.makedirs(artist_dir, exist_ok=True)
+        csv_path = os.path.join(artist_dir, "tracks.csv")
+
+    try:
+        append_track_to_csv(csv_path, title, artist, album)
+    except Exception as exc:
+        return False, f"Failed to modify tracklist CSV: {str(exc)}"
+
+    try:
+        # Resolve python executable from virtual environment or use current executable
+        python_bin = os.path.join(os.getcwd(), ".venv", "bin", "python")
+        if not os.path.exists(python_bin):
+            python_bin = "python"
+        
+        cmd = [python_bin, "main.py", "sync"]
+        if playlist:
+            cmd.extend([playlist, "-p"])
+        else:
+            cmd.append(artist)
+        cmd.extend(["--threads", "3"])
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if proc.returncode == 0:
+            return True, "Downloaded successfully"
+        
+        # Extract last line of error output
+        err_out = proc.stderr.strip() or proc.stdout.strip()
+        last_line = err_out.split("\n")[-1] if err_out else "Unknown sync failure"
+        return False, last_line
+    except subprocess.TimeoutExpired:
+        return False, "Download timed out after 3 minutes."
+    except Exception as exc:
+        return False, f"Sync subprocess error: {str(exc)}"
+
+def get_network_ips() -> list[str]:
+    ips = ["127.0.0.1"]
+    
+    # Get primary local interface IP
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        primary_ip = s.getsockname()[0]
+        s.close()
+        if primary_ip and primary_ip not in ips:
+            ips.append(primary_ip)
+    except Exception:
+        pass
+
+    # Discover Tailscale IP (CGNAT range: 100.64.0.0/10)
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            ip = info[4][0]
+            if ip.startswith("100.") and ip not in ips:
+                parts = ip.split(".")
+                if len(parts) == 4 and 64 <= int(parts[1]) <= 127:
+                    ips.append(ip)
+    except Exception:
+        pass
+
+    return ips
+
+def start_listeners(port=16969):
+    ips = get_network_ips()
+    print(f"Starting mobile server on port {port}...")
+    
+    def run_server(ip):
+        try:
+            server = ThreadingHTTPServer((ip, port), MobileHTTPHandler)
+            print(f" -> Listening on http://{ip}:{port}/")
+            server.serve_forever()
+        except Exception as exc:
+            print(f"Failed to bind listener on {ip}:{port}: {exc}")
+
+    threads = []
+    for ip in ips:
+        t = threading.Thread(target=run_server, args=(ip,), daemon=True)
+        t.start()
+        threads.append(t)
+
+    try:
+        while True:
+            threading.Event().wait(3600)
+    except KeyboardInterrupt:
+        print("\nShutting down server listeners.")
