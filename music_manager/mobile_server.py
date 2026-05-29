@@ -149,19 +149,22 @@ INDEX_HTML = """<!DOCTYPE html>
         <form id="downloadForm">
             <div class="field">
                 <label for="title">Song Title *</label>
-                <input type="text" id="title" required placeholder="e.g. Video Games">
+                <input type="text" id="title" required placeholder="e.g. Video Games" autocomplete="off">
             </div>
             <div class="field">
                 <label for="artist">Artist Name *</label>
-                <input type="text" id="artist" required placeholder="e.g. Lana Del Rey">
+                <input type="text" id="artist" required placeholder="e.g. Lana Del Rey" list="artist-list" autocomplete="off">
+                <datalist id="artist-list"></datalist>
             </div>
             <div class="field">
                 <label for="album">Album Name (Optional)</label>
-                <input type="text" id="album" placeholder="e.g. Born to Die">
+                <input type="text" id="album" placeholder="e.g. Born to Die" list="album-list" autocomplete="off">
+                <datalist id="album-list"></datalist>
             </div>
             <div class="field">
                 <label for="playlist">Playlist Name (Optional)</label>
-                <input type="text" id="playlist" placeholder="e.g. Chill Hits">
+                <input type="text" id="playlist" placeholder="e.g. Chill Hits" list="playlist-list" autocomplete="off">
+                <datalist id="playlist-list"></datalist>
             </div>
             <div class="checkbox-field" id="checkboxWrapper" style="display: none;">
                 <input type="checkbox" id="create_playlist">
@@ -181,6 +184,32 @@ INDEX_HTML = """<!DOCTYPE html>
         playlistInput.addEventListener('input', () => {
             checkboxWrapper.style.display = playlistInput.value.trim() ? 'flex' : 'none';
         });
+
+        async function loadCompletions() {
+            try {
+                const res = await fetch('/api/completions');
+                if (!res.ok) return;
+                const data = await res.json();
+                if (data.ok) {
+                    populateDatalist('artist-list', data.artists);
+                    populateDatalist('playlist-list', data.playlists);
+                    populateDatalist('album-list', data.albums);
+                }
+            } catch (err) {
+                console.error('Failed to load completions', err);
+            }
+        }
+
+        function populateDatalist(id, items) {
+            const list = document.getElementById(id);
+            if (!list) return;
+            list.innerHTML = '';
+            items.forEach(item => {
+                const opt = document.createElement('option');
+                opt.value = item;
+                list.appendChild(opt);
+            });
+        }
 
         form.addEventListener('submit', async (e) => {
             e.preventDefault();
@@ -209,6 +238,7 @@ INDEX_HTML = """<!DOCTYPE html>
                     statusBox.textContent = `✓ "${payload.title}" successfully synced and downloaded!`;
                     form.reset();
                     checkboxWrapper.style.display = 'none';
+                    loadCompletions(); // Refresh autocomplete choices
                 } else {
                     statusBox.className = 'status error';
                     statusBox.textContent = `✗ Failed: ${data.reason || 'Unknown error'}`;
@@ -220,6 +250,8 @@ INDEX_HTML = """<!DOCTYPE html>
                 submitBtn.disabled = false;
             }
         });
+
+        document.addEventListener('DOMContentLoaded', loadCompletions);
     </script>
 </body>
 </html>
@@ -235,6 +267,37 @@ class MobileHTTPHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(INDEX_HTML.encode("utf-8"))
+        elif self.path == "/api/completions":
+            try:
+                from music_manager.database import get_db_connection
+                with get_db_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT name FROM artists WHERE is_playlist = 0 ORDER BY name COLLATE NOCASE")
+                    artists = [row["name"] for row in cursor.fetchall()]
+                    
+                    cursor.execute("SELECT name FROM artists WHERE is_playlist = 1 ORDER BY name COLLATE NOCASE")
+                    playlists = [row["name"] for row in cursor.fetchall()]
+                    
+                    cursor.execute("SELECT DISTINCT album FROM tracks WHERE album IS NOT NULL AND album != '' ORDER BY album COLLATE NOCASE")
+                    albums = [row["album"] for row in cursor.fetchall()]
+                
+                data = {
+                    "ok": True,
+                    "artists": artists,
+                    "playlists": playlists,
+                    "albums": albums
+                }
+                
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode("utf-8"))
+            except Exception as exc:
+                logger.exception("Failed to fetch completions from database")
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "reason": str(exc)}).encode("utf-8"))
         else:
             self.send_response(404)
             self.end_headers()

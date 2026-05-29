@@ -189,7 +189,6 @@ def test_execute_sync_pipeline_tracks_txt_migration(tmp_path):
             playlist=None,
             create_playlist=False
         )
-        
         assert ok is True
         csv_path = artist_dir / "tracks.csv"
         assert csv_path.exists()
@@ -198,6 +197,38 @@ def test_execute_sync_pipeline_tracks_txt_migration(tmp_path):
             assert "Cardigan" in lines
             assert "Willow" in lines
             assert "Style" in lines
+
+def test_api_completions():
+    handler = MagicMock()
+    handler.path = "/api/completions"
+    handler.command = "GET"
+
+    mock_conn = MagicMock()
+    mock_cursor = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+    
+    mock_cursor.fetchall.side_effect = [
+        [{"name": "Lana Del Rey"}, {"name": "Taylor Swift"}],
+        [{"name": "Chill Hits"}, {"name": "Sad Indie"}],
+        [{"album": "Born To Die"}, {"album": "Evermore"}]
+    ]
+
+    with patch("music_manager.database.get_db_connection") as mock_get_db:
+        mock_get_db.return_value.__enter__.return_value = mock_conn
+        
+        MobileHTTPHandler.do_GET(handler)
+        
+        handler.send_response.assert_called_with(200)
+        handler.send_header.assert_called_with("Content-Type", "application/json; charset=utf-8")
+        
+        written_bytes = b"".join([call.args[0] for call in handler.wfile.write.call_args_list])
+        response_data = json.loads(written_bytes.decode("utf-8"))
+        
+        assert response_data["ok"] is True
+        assert response_data["artists"] == ["Lana Del Rey", "Taylor Swift"]
+        assert response_data["playlists"] == ["Chill Hits", "Sad Indie"]
+        assert response_data["albums"] == ["Born To Die", "Evermore"]
+
 
 
 
