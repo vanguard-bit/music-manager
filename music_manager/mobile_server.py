@@ -4,9 +4,34 @@ import json
 import socket
 import subprocess
 import threading
+import logging
+from logging.handlers import RotatingFileHandler
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from music_manager.config import MUSIC_DIR
 from music_manager.sources.csv_appender import append_track_to_csv
+
+# Setup logger
+log_file = os.path.join(MUSIC_DIR, "mobile_server.log")
+os.makedirs(MUSIC_DIR, exist_ok=True)
+
+logger = logging.getLogger("mobile_server")
+logger.setLevel(logging.INFO)
+
+# Create standard format
+formatter = logging.Formatter("[%(asctime)s] %(levelname)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+
+# Stream handler to print to terminal
+console_handler = logging.StreamHandler()
+console_handler.setFormatter(formatter)
+logger.addHandler(console_handler)
+
+# Rolling file handler to write to mobile_server.log
+try:
+    file_handler = RotatingFileHandler(log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+except Exception as e:
+    print(f"Warning: Could not configure log file at {log_file}: {e}")
 
 INDEX_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -202,8 +227,7 @@ INDEX_HTML = """<!DOCTYPE html>
 
 class MobileHTTPHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
-        # Suppress logging to keep output clean
-        pass
+        logger.info(f"{self.client_address[0]} - {self.command} {self.path} - {format % args}")
 
     def do_GET(self):
         if self.path == "/":
@@ -222,6 +246,7 @@ class MobileHTTPHandler(BaseHTTPRequestHandler):
             try:
                 data = json.loads(body.decode("utf-8"))
             except Exception:
+                logger.error(f"{self.client_address[0]} - Failed to parse POST JSON payload")
                 self.send_response(400)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
@@ -235,19 +260,23 @@ class MobileHTTPHandler(BaseHTTPRequestHandler):
             create_playlist = bool(data.get("create_playlist", False))
 
             if not title or not artist:
+                logger.warning(f"{self.client_address[0]} - Submission rejected: Title and Artist are required.")
                 self.send_response(400)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
                 self.wfile.write(json.dumps({"ok": False, "reason": "Title and Artist Name are required."}).encode("utf-8"))
                 return
 
+            logger.info(f"{self.client_address[0]} - Received download request: Title='{title}', Artist='{artist}', Album='{album}', Playlist='{playlist}', CreateNew='{create_playlist}'")
             ok, reason = execute_sync_pipeline(title, artist, album, playlist, create_playlist)
             if ok:
+                logger.info(f"{self.client_address[0]} - Download successful: '{title}' by '{artist}'")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
                 self.wfile.write(json.dumps({"ok": True, "message": "Downloaded successfully"}).encode("utf-8"))
             else:
+                logger.error(f"{self.client_address[0]} - Download failed: '{title}' by '{artist}'. Reason: {reason}")
                 self.send_response(400)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
@@ -262,6 +291,7 @@ def execute_sync_pipeline(title: str, artist: str, album: str | None, playlist: 
         if not os.path.isdir(playlist_dir):
             if not create_playlist:
                 return False, f"Playlist '{playlist}' does not exist. Please check the 'Create new playlist' box first."
+            logger.info(f"Creating new playlist directory: {playlist_dir}")
             os.makedirs(playlist_dir, exist_ok=True)
         csv_path = os.path.join(playlist_dir, "playlist.csv")
     else:
@@ -271,11 +301,12 @@ def execute_sync_pipeline(title: str, artist: str, album: str | None, playlist: 
 
     try:
         append_track_to_csv(csv_path, title, artist, album)
+        logger.info(f"Appended track to CSV: {csv_path}")
     except Exception as exc:
+        logger.exception(f"Failed to modify CSV at {csv_path}")
         return False, f"Failed to modify tracklist CSV: {str(exc)}"
 
     try:
-        # Resolve python executable from virtual environment or use current executable
         python_bin = os.path.join(os.getcwd(), ".venv", "bin", "python")
         if not os.path.exists(python_bin):
             python_bin = "python"
@@ -287,18 +318,22 @@ def execute_sync_pipeline(title: str, artist: str, album: str | None, playlist: 
             cmd.append(artist)
         cmd.extend(["--threads", "3"])
 
+        logger.info(f"Executing CLI sync subprocess: {' '.join(cmd)}")
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        
         if proc.returncode == 0:
             return True, "Downloaded successfully"
         
-        # Extract last line of error output
         err_out = proc.stderr.strip() or proc.stdout.strip()
         last_line = err_out.split("\n")[-1] if err_out else "Unknown sync failure"
         return False, last_line
     except subprocess.TimeoutExpired:
+        logger.error(f"CLI sync subprocess timed out for '{title}' by '{artist}' after 180 seconds.")
         return False, "Download timed out after 3 minutes."
     except Exception as exc:
+        logger.exception(f"CLI sync subprocess raised exception for '{title}' by '{artist}'")
         return False, f"Sync subprocess error: {str(exc)}"
+
 
 def get_network_ips() -> list[str]:
     ips = ["127.0.0.1"]
