@@ -135,4 +135,69 @@ def test_start_script_importable():
     from scripts.start_mobile_server import main
     assert main is not None
 
+def test_execute_sync_pipeline_dynamic_csv_discovery(tmp_path):
+    import os
+    with patch("music_manager.mobile_server.MUSIC_DIR", str(tmp_path)), \
+         patch("subprocess.run") as mock_run:
+        
+        mock_run.return_value = MagicMock(returncode=0)
+        
+        # Pre-create a custom CSV file inside a playlist folder
+        playlist_dir = tmp_path / "playlist" / "Chill Hits"
+        playlist_dir.mkdir(parents=True)
+        custom_csv = playlist_dir / "Spotdl - Custom Export.csv"
+        with open(custom_csv, "w", encoding="utf-8") as f:
+            f.write("Track Name,Artist Name(s),Album Name\n")
+            f.write("Radio,Lana Del Rey,Born To Die\n")
+            
+        ok, reason = execute_sync_pipeline(
+            title="Video Games",
+            artist="Lana Del Rey",
+            album="Born to Die",
+            playlist="Chill Hits",
+            create_playlist=False
+        )
+        
+        assert ok is True
+        # playlist.csv should NOT be created
+        assert not (playlist_dir / "playlist.csv").exists()
+        # Custom CSV should contain the appended track
+        with open(custom_csv, "r", encoding="utf-8") as f:
+            lines = f.read()
+            assert "Video Games" in lines
+            assert "Radio" in lines
+
+def test_execute_sync_pipeline_tracks_txt_migration(tmp_path):
+    import os
+    with patch("music_manager.mobile_server.MUSIC_DIR", str(tmp_path)), \
+         patch("subprocess.run") as mock_run:
+        
+        mock_run.return_value = MagicMock(returncode=0)
+        
+        # Pre-create a legacy tracks.txt file inside an artist folder
+        artist_dir = tmp_path / "artist" / "Taylor Swift"
+        artist_dir.mkdir(parents=True)
+        txt_file = artist_dir / "tracks.txt"
+        with open(txt_file, "w", encoding="utf-8") as f:
+            f.write("Taylor Swift - Cardigan\n")
+            f.write("Taylor Swift - Willow\n")
+            
+        ok, reason = execute_sync_pipeline(
+            title="Style",
+            artist="Taylor Swift",
+            album="1989",
+            playlist=None,
+            create_playlist=False
+        )
+        
+        assert ok is True
+        csv_path = artist_dir / "tracks.csv"
+        assert csv_path.exists()
+        with open(csv_path, "r", encoding="utf-8") as f:
+            lines = f.read()
+            assert "Cardigan" in lines
+            assert "Willow" in lines
+            assert "Style" in lines
+
+
 

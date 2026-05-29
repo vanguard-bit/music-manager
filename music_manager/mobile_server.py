@@ -286,18 +286,57 @@ class MobileHTTPHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
 def execute_sync_pipeline(title: str, artist: str, album: str | None, playlist: str | None, create_playlist: bool) -> tuple[bool, str]:
+    import glob
     if playlist:
-        playlist_dir = os.path.join(MUSIC_DIR, "playlist", playlist)
-        if not os.path.isdir(playlist_dir):
+        collection_dir = os.path.join(MUSIC_DIR, "playlist", playlist)
+        if not os.path.isdir(collection_dir):
             if not create_playlist:
                 return False, f"Playlist '{playlist}' does not exist. Please check the 'Create new playlist' box first."
-            logger.info(f"Creating new playlist directory: {playlist_dir}")
-            os.makedirs(playlist_dir, exist_ok=True)
-        csv_path = os.path.join(playlist_dir, "playlist.csv")
+            logger.info(f"Creating new playlist directory: {collection_dir}")
+            os.makedirs(collection_dir, exist_ok=True)
+        default_csv_name = "playlist.csv"
     else:
-        artist_dir = os.path.join(MUSIC_DIR, "artist", artist)
-        os.makedirs(artist_dir, exist_ok=True)
-        csv_path = os.path.join(artist_dir, "tracks.csv")
+        collection_dir = os.path.join(MUSIC_DIR, "artist", artist)
+        os.makedirs(collection_dir, exist_ok=True)
+        default_csv_name = "tracks.csv"
+
+    # Discover existing CSV file in the directory
+    csv_files = glob.glob(os.path.join(collection_dir, "*.csv"))
+    if csv_files:
+        # Prefer the default CSV name if it exists, otherwise use the first CSV file found
+        prefer_path = os.path.join(collection_dir, default_csv_name)
+        if prefer_path in csv_files:
+            csv_path = prefer_path
+        else:
+            csv_path = csv_files[0]
+    else:
+        csv_path = os.path.join(collection_dir, default_csv_name)
+        
+        # If no CSV exists, but tracks.txt exists, migrate it to CSV first!
+        txt_path = os.path.join(collection_dir, "tracks.txt")
+        if os.path.exists(txt_path):
+            logger.info(f"Migrating legacy tracklist {txt_path} to CSV at {csv_path}")
+            try:
+                txt_entries = []
+                with open(txt_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            txt_entries.append(line)
+                
+                from music_manager.sources.csv_appender import STANDARD_HEADERS
+                with open(csv_path, "w", encoding="utf-8", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(STANDARD_HEADERS)
+                    for entry in txt_entries:
+                        if " - " in entry:
+                            ent_artist, ent_title = entry.split(" - ", 1)
+                        else:
+                            ent_artist, ent_title = "", entry
+                        writer.writerow([ent_title.strip(), ent_artist.strip(), ""])
+                logger.info(f"Successfully migrated {len(txt_entries)} entries to {csv_path}")
+            except Exception as e:
+                logger.exception(f"Failed to migrate legacy txt to CSV: {e}")
 
     try:
         append_track_to_csv(csv_path, title, artist, album)
