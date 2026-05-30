@@ -363,8 +363,15 @@ def execute_sync_pipeline(title: str, artist: str, album: str | None, playlist: 
         os.makedirs(collection_dir, exist_ok=True)
         default_csv_name = "tracks.csv"
 
-    # Discover existing CSV file in the directory
-    csv_files = glob.glob(os.path.join(collection_dir, "*.csv"))
+    # Discover existing CSV file in the directory (excluding report files)
+    csv_files = [
+        f for f in glob.glob(os.path.join(collection_dir, "*.csv"))
+        if not (
+            f.endswith(".missing.csv")
+            or "discard" in os.path.basename(f).lower()
+            or "conflict" in os.path.basename(f).lower()
+        )
+    ]
     if csv_files:
         # Prefer the default CSV name if it exists, otherwise use the first CSV file found
         prefer_path = os.path.join(collection_dir, default_csv_name)

@@ -254,9 +254,25 @@ def load_collection_tracklist(name, is_playlist=False):
     artist_dir = get_collection_dir(name, is_playlist=is_playlist)
 
     entries = []
-    csv_files = glob.glob(os.path.join(artist_dir, "*.csv"))
-    if csv_files:
-        entries = extract_tracks_from_csv(csv_files[0])
+    
+    # 1. Prefer default names if they exist
+    default_name = "playlist.csv" if is_playlist else "tracks.csv"
+    default_path = os.path.join(artist_dir, default_name)
+    if os.path.exists(default_path):
+        entries = extract_tracks_from_csv(default_path)
+    else:
+        # 2. Otherwise discover existing non-report CSV files
+        csv_files = [
+            f for f in glob.glob(os.path.join(artist_dir, "*.csv"))
+            if not (
+                f.endswith(".missing.csv")
+                or "discard" in os.path.basename(f).lower()
+                or "conflict" in os.path.basename(f).lower()
+            )
+        ]
+        if csv_files:
+            csv_files.sort()
+            entries = extract_tracks_from_csv(csv_files[0])
 
     if not entries:
         tracks_file = os.path.join(artist_dir, "tracks.txt")

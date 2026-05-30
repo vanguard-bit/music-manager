@@ -229,6 +229,45 @@ def test_api_completions():
         assert response_data["playlists"] == ["Chill Hits", "Sad Indie"]
         assert response_data["albums"] == ["Born To Die", "Evermore"]
 
+def test_execute_sync_pipeline_ignores_utility_csv_files(tmp_path):
+    import os
+    with patch("music_manager.mobile_server.MUSIC_DIR", str(tmp_path)), \
+         patch("subprocess.run") as mock_run:
+        
+        mock_run.return_value = MagicMock(returncode=0)
+        
+        playlist_dir = tmp_path / "playlist" / "Chill Hits"
+        playlist_dir.mkdir(parents=True)
+        
+        # Create a report CSV and a real custom tracklist CSV
+        report_csv = playlist_dir / "Chill Hits.missing.csv"
+        with open(report_csv, "w", encoding="utf-8") as f:
+            f.write("query,title,status,reason,file_path\n")
+            
+        custom_csv = playlist_dir / "Spotdl - Custom Export.csv"
+        with open(custom_csv, "w", encoding="utf-8") as f:
+            f.write("Track Name,Artist Name(s),Album Name\n")
+            
+        ok, reason = execute_sync_pipeline(
+            title="Video Games",
+            artist="Lana Del Rey",
+            album="Born to Die",
+            playlist="Chill Hits",
+            create_playlist=False
+        )
+        
+        assert ok is True
+        
+        # Verify the track was appended to Custom CSV, not the report CSV
+        with open(custom_csv, "r", encoding="utf-8") as f:
+            custom_lines = f.read()
+            assert "Video Games" in custom_lines
+            
+        with open(report_csv, "r", encoding="utf-8") as f:
+            report_lines = f.read()
+            assert "Video Games" not in report_lines
+
+
 
 
 
