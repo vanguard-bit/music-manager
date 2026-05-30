@@ -274,6 +274,57 @@ def test_execute_sync_pipeline_ignores_utility_csv_files(tmp_path):
             report_lines = f.read()
             assert "Video Games" not in report_lines
 
+def test_execute_sync_pipeline_descriptive_outcomes(tmp_path):
+    import os
+    # Scenario 1: Skipped
+    with patch("music_manager.mobile_server.MUSIC_DIR", str(tmp_path)), \
+         patch("subprocess.run") as mock_run:
+        
+        mock_run.return_value = MagicMock(returncode=0, stdout="No pending tracks to download for collection 'Chill Hits'.")
+        
+        ok, reason = execute_sync_pipeline(
+            title="Video Games",
+            artist="Lana Del Rey",
+            album="Born to Die",
+            playlist="Chill Hits",
+            create_playlist=True
+        )
+        assert ok is True
+        assert reason == "Skipped (Already exists)"
+        
+    # Scenario 2: Reused from cache
+    with patch("music_manager.mobile_server.MUSIC_DIR", str(tmp_path)), \
+         patch("subprocess.run") as mock_run:
+        
+        mock_run.return_value = MagicMock(returncode=0, stdout="[1/1] Reused cached file: Lana Del Rey - Video Games")
+        
+        ok, reason = execute_sync_pipeline(
+            title="Video Games",
+            artist="Lana Del Rey",
+            album="Born to Die",
+            playlist="Chill Hits",
+            create_playlist=True
+        )
+        assert ok is True
+        assert reason == "Reused from cache"
+        
+    # Scenario 3: Newly downloaded
+    with patch("music_manager.mobile_server.MUSIC_DIR", str(tmp_path)), \
+         patch("subprocess.run") as mock_run:
+        
+        mock_run.return_value = MagicMock(returncode=0, stdout="[1/1] Finished download: Lana Del Rey - Video Games")
+        
+        ok, reason = execute_sync_pipeline(
+            title="Video Games",
+            artist="Lana Del Rey",
+            album="Born to Die",
+            playlist="Chill Hits",
+            create_playlist=True
+        )
+        assert ok is True
+        assert reason == "Downloaded successfully"
+
+
 
 
 

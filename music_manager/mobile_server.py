@@ -239,7 +239,7 @@ INDEX_HTML = """<!DOCTYPE html>
                 const data = await res.json();
                 if (res.ok && data.ok) {
                     statusBox.className = 'status success';
-                    statusBox.textContent = `✓ "${payload.title}" successfully synced and downloaded!`;
+                    statusBox.textContent = `✓ "${payload.title}" successfully synced: ${data.message || 'Downloaded successfully'}!`;
                     form.reset();
                     checkboxWrapper.style.display = 'none';
                     loadCompletions(); // Refresh autocomplete choices
@@ -488,7 +488,25 @@ def execute_sync_pipeline(
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
 
         if proc.returncode == 0:
-            return True, "Downloaded successfully"
+            stdout_clean = proc.stdout or ""
+            outcome = "Downloaded successfully"
+            title_lower = title.lower()
+            
+            if "No pending tracks to download" in stdout_clean:
+                outcome = "Skipped (Already exists)"
+            else:
+                for line in stdout_clean.splitlines():
+                    if title_lower in line.lower():
+                        if "skipping download" in line.lower() or "no download needed" in line.lower():
+                            outcome = "Skipped (Already exists)"
+                            break
+                        elif "reused cached" in line.lower() or "linked from cache" in line.lower():
+                            outcome = "Reused from cache"
+                            break
+                        elif "finished download" in line.lower() or "download completed" in line.lower():
+                            outcome = "Downloaded successfully"
+                            break
+            return True, outcome
 
         err_out = proc.stderr.strip() or proc.stdout.strip()
         last_line = err_out.split("\n")[-1] if err_out else "Unknown sync failure"
