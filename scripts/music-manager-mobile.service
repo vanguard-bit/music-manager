@@ -1,0 +1,16 @@
+[Unit]
+Description=Music Manager Mobile Server
+After=network.target navidrome.service
+PartOf=audiomuse.target
+
+[Service]
+Type=simple
+User=loki
+Group=loki
+WorkingDirectory=/mnt/hdd/music-manager
+ExecStart=/mnt/hdd/music-manager/.venv/bin/python scripts/start_mobile_server.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=audiomuse.target
