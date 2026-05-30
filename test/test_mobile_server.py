@@ -32,7 +32,8 @@ def test_api_download_validation():
 def test_get_network_ips():
     with patch("socket.socket") as mock_socket, \
          patch("socket.getaddrinfo") as mock_getaddrinfo, \
-         patch("socket.gethostname") as mock_gethostname:
+         patch("socket.gethostname") as mock_gethostname, \
+         patch("subprocess.run") as mock_run:
         
         # Mock eth0 IP resolution
         mock_instance = MagicMock()
@@ -42,13 +43,19 @@ def test_get_network_ips():
         # Mock hostname
         mock_gethostname.return_value = "my-test-host"
         
-        # Mock getaddrinfo to return tailscale and other IPs
+        # Mock getaddrinfo to return tailscale and other IPs (fallback)
         mock_getaddrinfo.return_value = [
-            (None, None, None, None, ("100.65.10.20", 0)), # Tailscale CGNAT
+            (None, None, None, None, ("100.65.10.20", 0)),
             (None, None, None, None, ("127.0.0.1", 0)),
             (None, None, None, None, ("192.168.1.50", 0)),
-            (None, None, None, None, ("8.8.8.8", 0)), # Outside CGNAT but shouldn't match Tailscale pattern
+            (None, None, None, None, ("8.8.8.8", 0)),
         ]
+        
+        # Mock subprocess ip command output
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout="1: lo    inet 127.0.0.1/8 scope host lo\n2: eth0    inet 192.168.1.50/24 brd 192.168.1.255 scope global eth0\n3: tailscale0    inet 100.65.10.20/32 scope global tailscale0"
+        )
         
         ips = get_network_ips()
         assert "127.0.0.1" in ips
