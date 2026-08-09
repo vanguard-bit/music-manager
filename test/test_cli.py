@@ -39,7 +39,7 @@ class TestBuildParser:
         p = build_parser()
         for cmd in (
             "sync", "bootstrap", "status", "list", "remove", "delete",
-            "repair-paths", "re-embed", "romanize-lrc", "romanize-embed",
+            "repair-paths", "repair-lyrics", "re-embed", "romanize-lrc", "romanize-embed",
             "export-m3u", "cleanup-playlist-links", "pull-playlist",
         ):
             extra = ["ArtistName"]
@@ -47,7 +47,7 @@ class TestBuildParser:
                 extra = []
             elif cmd == "romanize-embed":
                 extra = ["--dry-run"]
-            elif cmd in ("re-embed", "romanize-lrc"):
+            elif cmd in ("re-embed", "repair-lyrics", "romanize-lrc"):
                 extra = ["ArtistName", "--all"]
             elif cmd in ("remove", "delete"):
                 extra = ["ArtistName", "--all"]
@@ -619,3 +619,27 @@ class TestCmdReembed:
             assert row["status"] == "completed"
             assert row["file_path"] == final_path
             assert row["failure_reason"] is None
+
+
+class TestCmdRepairLyrics:
+    def test_repair_lyrics_parser_exists(self):
+        from music_manager.cli import build_parser
+
+        parser = build_parser()
+        args = parser.parse_args(["repair-lyrics", "Lana Del Rey", "--dry-run", "--all"])
+        assert args.func.__name__ == "cmd_repair_lyrics"
+        assert args.dry_run is True
+        assert args.all is True
+
+        args = parser.parse_args(
+            ["repair-lyrics", "Lana Del Rey", "--track", "Honeymoon", "Diet Mountain Dew"]
+        )
+        assert args.track == ["Honeymoon", "Diet Mountain Dew"]
+
+        args = parser.parse_args(
+            ["repair-lyrics", "Lana Del Rey", "--all", "--threads", "5", "--redownload", "--asr", "--backup"]
+        )
+        assert args.threads == 5
+        assert args.redownload is True
+        assert args.asr is True
+        assert args.backup is True

@@ -13,6 +13,7 @@ Subcommands
   remove    <name>   Remove specific tracks from the database (files on disk are untouched).
   delete    <name>   Remove specific tracks from the DB and delete files.
   repair-paths <name> Rename completed tracks to canonical titles and fix DB paths.
+  repair-lyrics <name> Detect and fix lyrics sync drift (offset / optional redownload / ASR)
   re-embed      <name>   Re-fetch iTunes metadata and embed tags into existing files
   romanize-lrc  <name>   Romanize sidecar .lrc files (rules or AI); does not touch M4A tags
   romanize-embed         Scan .lrc + plain M4A lyrics under MUSIC_DIR; AI romanize + lyrics-only embed
@@ -893,6 +894,150 @@ def cmd_reembed(args):
         sys.exit(1)
 
 
+def cmd_repair_lyrics(args):
+    """Detect and repair lyrics sync drift for completed tracks."""
+    from rich.progress import (
+        BarColumn,
+        MofNCompleteColumn,
+        Progress,
+        SpinnerColumn,
+        TextColumn,
+        TimeElapsedColumn,
+    )
+
+    from music_manager.lyrics_sync import repair_collection_lyrics
+
+    if args.asr:
+        from music_manager.lyrics_sync_asr import whisper_available
+
+        if not whisper_available():
+            console.print(
+                "[red]faster-whisper not installed. "
+                "Install with: pip install -e '.[lyrics-repair]'[/red]"
+            )
+            sys.exit(1)
+
+    artist = args.artist
+    is_playlist = getattr(args, "playlist", False)
+    coll_type = "playlist" if is_playlist else "artist"
+    mode = "dry run" if args.dry_run else "repair"
+    scope = "all tracks" if args.all else f"{len(args.track)} track selection(s)"
+    threads = max(1, args.threads)
+    extras = []
+    if args.redownload:
+        extras.append("redownload")
+    if args.asr:
+        extras.append("ASR")
+    if args.backup:
+        extras.append("backup")
+    extra_note = f", {', '.join(extras)}" if extras else ""
+
+    console.print(
+        f"\n[bold cyan]Repairing lyrics sync[/bold cyan] ({mode}, {scope}{extra_note}, "
+        f"{threads} thread{'s' if threads != 1 else ''}) "
+        f"for {coll_type}: [bold]{artist}[/bold]\n"
+    )
+
+    progress_lock = threading.Lock()
+
+    def on_progress(current, total, query, event):
+        with progress_lock:
+            if event == "init":
+                progress.update(task_id, total=total or 1)
+                return
+            label = query if len(query) <= 55 else query[:52] + "..."
+            if event == "start":
+                progress.update(task_id, completed=current - 1, description=label)
+            elif event in (
+                "ok",
+                "offset",
+                "redownloaded",
+                "flagged",
+                "redownload_failed",
+                "romanize_failed",
+                "skipped_no_lrc",
+            ):
+                progress.update(task_id, completed=current, description=label)
+
+    try:
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=console,
+            transient=False,
+        ) as progress:
+            task_id = progress.add_task("Preparing…", total=1)
+            result = repair_collection_lyrics(
+                artist,
+                is_playlist=is_playlist,
+                track_fragments=args.track if not args.all else None,
+                dry_run=args.dry_run,
+                redownload=args.redownload,
+                use_asr=args.asr,
+                backup=args.backup,
+                threads=threads,
+                progress_callback=on_progress,
+            )
+    except LookupError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        console.print("Run [bold]bootstrap[/bold] or [bold]sync[/bold] first.")
+        sys.exit(1)
+    except FileNotFoundError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        sys.exit(1)
+
+    if result["selected"] == 0:
+        console.print(
+            f"[yellow]No tracks matched the selection for {coll_type} '{artist}'.[/yellow]"
+        )
+        return
+
+    if result["results"]:
+        table = Table(
+            title="Lyrics repair results",
+            box=box.SIMPLE_HEAD,
+            header_style="bold",
+        )
+        table.add_column("Track", ratio=2)
+        table.add_column("Status", ratio=1)
+        table.add_column("Delta", justify="right", ratio=1)
+        table.add_column("Notes", ratio=2)
+        for item in result["results"]:
+            delta = item.get("delta")
+            if delta is None:
+                delta_str = "—"
+            else:
+                delta_str = f"{delta:+.1f}s"
+            table.add_row(
+                item["query"],
+                item["status"],
+                delta_str,
+                item.get("notes") or "—",
+            )
+        console.print(table)
+        console.print()
+
+    suffix = " (no changes written)" if args.dry_run else ""
+    console.print(
+        f"[bold green]✓ Lyrics repair complete for '{artist}'.[/bold green]{suffix}  "
+        f"[dim]{result['selected']} scanned, "
+        f"{result['ok']} ok, {result['offset']} offset, "
+        f"{result['redownloaded']} redownloaded, {result['flagged']} flagged, "
+        f"{result['redownload_failed']} redownload failed, "
+        f"{result['romanize_failed']} romanize failed, "
+        f"{result['skipped_no_lrc']} skipped (no .lrc).[/dim]"
+    )
+    if args.backup and not args.dry_run and result["offset"]:
+        console.print("[dim]Backups: *.lrc.bak beside each updated file.[/dim]")
+    if is_playlist and not args.dry_run and (
+        result["offset"] or result["redownloaded"]
+    ):
+        _auto_export_playlist_m3u(artist, "repair-lyrics")
+
+
 def cmd_list(args):
     """List all artists and playlists in the database."""
     from music_manager.database import get_all_artist_stats
@@ -1123,6 +1268,32 @@ def build_parser():
                            help="Concurrent embed workers (default: 3). Use 1 for sequential.")
 
     p_reembed.set_defaults(func=cmd_reembed)
+
+    # repair-lyrics
+    p_repair_lyrics = subparsers.add_parser(
+        "repair-lyrics",
+        help="Detect and fix lyrics sync drift (duration offset; optional redownload / ASR).",
+    )
+    p_repair_lyrics.add_argument("artist", help="Artist or playlist name.").completer = artist_completer
+    p_repair_lyrics.add_argument("-p", "--playlist", action="store_true",
+                                 help="Target a playlist instead of an artist.")
+    p_repair_lyrics.add_argument("--dry-run", action="store_true",
+                                 help="Preview repairs without writing changes.")
+    p_repair_lyrics.add_argument("--redownload", action="store_true",
+                                 help="Re-download audio when wrong-cut drift is detected.")
+    p_repair_lyrics.add_argument("--asr", action="store_true",
+                                 help="Use local Whisper for low-confidence first-line alignment.")
+    p_repair_lyrics.add_argument("--backup", action="store_true",
+                                 help="Write .lrc.bak before overwriting (first run only per file).")
+    grp_repair_lyrics = p_repair_lyrics.add_mutually_exclusive_group(required=True)
+    grp_repair_lyrics.add_argument("--all", action="store_true",
+                                   help="Repair ALL completed tracks for this artist/playlist.")
+    grp_repair_lyrics.add_argument("--track", nargs="+", metavar="TITLE",
+                                   help="Repair tracks whose title/query contains any TITLE (case-insensitive). "
+                                        "Pass multiple titles to repair several tracks at once.")
+    p_repair_lyrics.add_argument("--threads", type=int, default=3, metavar="N",
+                                   help="Concurrent repair workers (default: 3). Use 1 for sequential.")
+    p_repair_lyrics.set_defaults(func=cmd_repair_lyrics)
 
     # romanize-lrc
     p_roman = subparsers.add_parser(
