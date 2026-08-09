@@ -251,6 +251,33 @@ def itunes_duration_seconds(match: dict | None) -> float | None:
         return None
 
 
+def compute_offset(
+    file_duration: float | None,
+    reference_duration: float | None,
+    lrc_content: str,
+    *,
+    audio_path: str | None = None,
+    use_asr: bool = False,
+) -> tuple[ShiftKind, float | None]:
+    first, last = lrc_time_bounds(lrc_content)
+    kind, delta = classify_sync(file_duration, reference_duration, first, last)
+    if kind in ("ok", "offset", "wrong_cut") and kind != "low_confidence":
+        return kind, delta
+    if use_asr and audio_path and first is not None:
+        from music_manager.lyrics_sync_asr import find_first_line_offset
+
+        text = first_timed_lyric_text(lrc_content)
+        if not text:
+            return "low_confidence", None
+        asr_delta = find_first_line_offset(
+            audio_path, text, lrc_first_time=first
+        )
+        if asr_delta is None:
+            return "low_confidence", None
+        return "offset", asr_delta
+    return kind, delta
+
+
 def resolve_expected_duration(artist, title, album=None) -> float | None:
     from music_manager.metadata import _lrclib_search_results, resolve_itunes_metadata
 
