@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import shutil
@@ -16,6 +17,7 @@ from music_manager.metadata import (
     resolve_canonical_title,
     resolve_itunes_metadata,
 )
+from music_manager.lyrics_sync import resolve_expected_duration
 
 console = Console()
 print_lock = threading.Lock()
@@ -143,6 +145,72 @@ def deduplicate_by_hardlink(expected_path, completed_cache, track_query, artist=
     return False, None
 
 
+def _pick_youtube_entry(entries, expected_duration):
+    from music_manager.lyrics_sync import YT_DURATION_TOLERANCE_S
+
+    if not entries:
+        return None, "no search results"
+    if expected_duration is None:
+        return entries[0], None
+    good = []
+    for e in entries:
+        d = e.get("duration")
+        try:
+            d_f = float(d) if d is not None else None
+        except (TypeError, ValueError):
+            d_f = None
+        if d_f is None:
+            continue
+        if abs(d_f - expected_duration) <= YT_DURATION_TOLERANCE_S:
+            good.append((abs(d_f - expected_duration), e))
+    if good:
+        good.sort(key=lambda x: x[0])
+        return good[0][1], None
+    return entries[0], (
+        f"no YT candidate within {YT_DURATION_TOLERANCE_S}s of "
+        f"{expected_duration:.1f}s; using best search hit"
+    )
+
+
+def _append_ytdlp_cookies(cmd, cookies_from_browser=None):
+    if cookies_from_browser:
+        cmd.extend(["--cookies-from-browser", cookies_from_browser])
+    elif COOKIES_PATH and os.path.exists(COOKIES_PATH):
+        cmd.extend(["--cookies", COOKIES_PATH])
+    return cmd
+
+
+def _yt_search_entries(ytdlp_bin, query, cookies_from_browser=None):
+    cmd = [
+        ytdlp_bin,
+        "--js-runtimes",
+        "node",
+        "--remote-components",
+        "ejs:github",
+        "--flat-playlist",
+        "--dump-single-json",
+        "--no-warnings",
+        f"ytsearch3:{query}",
+    ]
+    _append_ytdlp_cookies(cmd, cookies_from_browser)
+    process = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if process.returncode != 0:
+        return []
+    try:
+        data = json.loads(process.stdout)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    entries = data.get("entries") or []
+    return [e for e in entries if isinstance(e, dict)]
+
+
 def download_single_track(track_query, artist_dir, cookies_from_browser=None, audio_format="m4a", index=1, total=1, completed_cache=None, artist_id=None, album=None, reference_only=False):
     """
     Downloads a single track using yt-dlp.
@@ -234,8 +302,10 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
     else:
         search_query = track_query
 
-    # 4. Trigger yt-dlp to download the track
-    def _build_cmd(query):
+    expected_duration = resolve_expected_duration(lookup_artist, title, album)
+
+    # 4. Probe ytsearch3 results, pick by duration, then download chosen URL
+    def _build_download_cmd(target):
         return [
             ytdlp_bin,
             "--js-runtimes",
@@ -251,15 +321,12 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
             "--force-overwrites",
             "--output",
             f"{artist_dir}/{output_stem}.%(ext)s",
-            f"ytsearch1:{query}",
+            target,
         ]
 
-    def _run_download(query):
-        cmd = _build_cmd(query)
-        if cookies_from_browser:
-            cmd.extend(["--cookies-from-browser", cookies_from_browser])
-        elif COOKIES_PATH and os.path.exists(COOKIES_PATH):
-            cmd.extend(["--cookies", COOKIES_PATH])
+    def _run_download(target):
+        cmd = _build_download_cmd(target)
+        _append_ytdlp_cookies(cmd, cookies_from_browser)
         return subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
@@ -267,9 +334,23 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
             text=True,
         )
 
+    def _attempt_query(query):
+        entries = _yt_search_entries(ytdlp_bin, query, cookies_from_browser)
+        picked, note = _pick_youtube_entry(entries, expected_duration)
+        if picked is None:
+            return None, note
+        if note:
+            safe_print(f"[{index}/{total}] [dim]{note}[/dim]")
+        target = picked.get("webpage_url") or picked.get("url")
+        if not target and picked.get("id"):
+            target = f"https://www.youtube.com/watch?v={picked['id']}"
+        if not target:
+            return None, "no usable URL in search result"
+        return _run_download(target), note
+
     try:
-        process = _run_download(search_query)
-        if process.returncode == 0 and os.path.exists(expected_path):
+        process, _ = _attempt_query(search_query) or (None, None)
+        if process and process.returncode == 0 and os.path.exists(expected_path):
             safe_print(f"[{index}/{total}] [bold green]Successfully downloaded:[/bold green] {track_query}")
             return True, expected_path, False
 
@@ -281,12 +362,12 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
             safe_print(
                 f"[{index}/{total}] [dim]Retrying with album context for punctuation-only title:[/dim] {track_query}"
             )
-            process = _run_download(fallback_query)
-            if process.returncode == 0 and os.path.exists(expected_path):
+            process, _ = _attempt_query(fallback_query) or (None, None)
+            if process and process.returncode == 0 and os.path.exists(expected_path):
                 safe_print(f"[{index}/{total}] [bold green]Successfully downloaded:[/bold green] {track_query}")
                 return True, expected_path, False
 
-        err_msg = process.stderr or process.stdout or ""
+        err_msg = (process.stderr or process.stdout if process else "") or ""
         last_lines = "\n".join(
             [line.strip() for line in err_msg.strip().split("\n") if line.strip()][-3:]
         )

@@ -1,7 +1,65 @@
+import json
 import os
 import subprocess
 from unittest.mock import patch, MagicMock
 import pytest
+
+
+def _mock_search_then_download_side_effect(default_duration=180, audio_bytes=b"audio_bytes"):
+    """Return subprocess side_effect: search JSON then write audio on download."""
+    def side_effect_subprocess(cmd, *args, **kwargs):
+        proc = MagicMock()
+        if "--dump-single-json" in cmd:
+            proc.returncode = 0
+            proc.stdout = json.dumps({
+                "entries": [
+                    {
+                        "id": "mockvid",
+                        "duration": default_duration,
+                        "webpage_url": "https://www.youtube.com/watch?v=mockvid",
+                    }
+                ]
+            })
+            proc.stderr = ""
+            return proc
+        if "--extract-audio" in cmd:
+            for i, arg in enumerate(cmd):
+                if arg == "--output":
+                    out_path = cmd[i + 1].replace(".%(ext)s", ".m4a")
+                    with open(out_path, "wb") as f:
+                        f.write(audio_bytes)
+                    break
+            proc.returncode = 0
+            proc.stdout = "Success"
+            proc.stderr = ""
+            return proc
+        proc.returncode = 1
+        proc.stdout = ""
+        proc.stderr = "unexpected command"
+        return proc
+    return side_effect_subprocess
+
+
+from music_manager.downloader import _pick_youtube_entry
+
+
+def test_pick_youtube_entry_prefers_duration_match():
+    entries = [
+        {"id": "a", "duration": 240, "webpage_url": "https://y.t/a"},
+        {"id": "b", "duration": 181, "webpage_url": "https://y.t/b"},
+    ]
+    picked, note = _pick_youtube_entry(entries, expected_duration=180.0)
+    assert picked["id"] == "b"
+    assert note is None
+
+
+def test_pick_youtube_entry_fallback_when_none_match():
+    entries = [
+        {"id": "a", "duration": 300, "webpage_url": "https://y.t/a"},
+    ]
+    picked, note = _pick_youtube_entry(entries, expected_duration=180.0)
+    assert picked["id"] == "a"
+    assert note
 
 @pytest.fixture
 def mock_env(tmp_path):
@@ -47,7 +105,18 @@ def test_download_skips_already_completed(mock_env):
 
     # Mock subprocess.run, resolve_itunes_metadata, and embed_m4a_metadata
     def side_effect_subprocess(cmd, *args, **kwargs):
-        # Write the output file for Video Games
+        if "--dump-single-json" in cmd:
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.stdout = json.dumps({
+                "entries": [{
+                    "id": "vg",
+                    "duration": 280,
+                    "webpage_url": "https://www.youtube.com/watch?v=vg",
+                }]
+            })
+            proc.stderr = ""
+            return proc
         for i, arg in enumerate(cmd):
             if arg == "--output":
                 out_pattern = cmd[i + 1]
@@ -77,8 +146,8 @@ def test_download_skips_already_completed(mock_env):
         success = run_yt_download("Lana Del Rey", threads=2)
         assert success is True
 
-        # subprocess.run should only be called once (for Video Games), not for Born To Die
-        assert mock_run.call_count == 1
+        # subprocess.run: search + download for Video Games only
+        assert mock_run.call_count == 2
         called_cmds = [call.args[0] for call in mock_run.call_args_list]
         assert any("Video Games" in cmd[-1] for cmd in called_cmds)
         assert not any("Born To Die" in cmd[-1] for cmd in called_cmds)
@@ -96,7 +165,18 @@ def test_pending_tracks_are_downloaded_and_completed(mock_env):
     tracks_txt.write_text("Lana Del Rey - Blue Jeans\n")
 
     def side_effect_subprocess(cmd, *args, **kwargs):
-        # Write the output file for Blue Jeans
+        if "--dump-single-json" in cmd:
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.stdout = json.dumps({
+                "entries": [{
+                    "id": "bj",
+                    "duration": 210,
+                    "webpage_url": "https://www.youtube.com/watch?v=bj",
+                }]
+            })
+            proc.stderr = ""
+            return proc
         for i, arg in enumerate(cmd):
             if arg == "--output":
                 out_pattern = cmd[i + 1]
@@ -126,7 +206,7 @@ def test_pending_tracks_are_downloaded_and_completed(mock_env):
         success = run_yt_download("Lana Del Rey")
         assert success is True
         
-        assert mock_run.call_count == 1
+        assert mock_run.call_count == 2
         assert mock_embed.call_count == 1
 
         # Check SQLite DB
@@ -152,9 +232,19 @@ def test_download_failures_recorded_in_db(mock_env):
     tracks_txt = artist_dir / "tracks.txt"
     tracks_txt.write_text("Lana Del Rey - National Anthem\n")
 
-    # subprocess.run returns error code
     def side_effect_subprocess(cmd, *args, **kwargs):
         proc = MagicMock()
+        if "--dump-single-json" in cmd:
+            proc.returncode = 0
+            proc.stdout = json.dumps({
+                "entries": [{
+                    "id": "na",
+                    "duration": 200,
+                    "webpage_url": "https://www.youtube.com/watch?v=na",
+                }]
+            })
+            proc.stderr = ""
+            return proc
         proc.returncode = 1
         proc.stdout = "Failed due to geolocation restriction"
         proc.stderr = "ERROR: Video unavailable in your country"
@@ -168,7 +258,7 @@ def test_download_failures_recorded_in_db(mock_env):
         success = run_yt_download("Lana Del Rey")
         assert success is True
         
-        assert mock_run.call_count == 1
+        assert mock_run.call_count == 2
 
         # Check SQLite DB
         from music_manager.database import get_db_connection
@@ -191,25 +281,36 @@ def test_punctuation_only_title_retries_with_album_context(mock_env):
         "\"!!!!!!!\",Billie Eilish,\"WHEN WE ALL FALL ASLEEP, WHERE DO WE GO?\"\n"
     )
 
-    calls = []
+    search_queries = []
 
     def side_effect_subprocess(cmd, *args, **kwargs):
-        calls.append(cmd[-1])
         proc = MagicMock()
-        if len(calls) == 1:
-            proc.returncode = 1
-            proc.stdout = "query page 1: Downloading API JSON\nDownloading 0 items"
-            proc.stderr = ""
-        else:
-            for i, arg in enumerate(cmd):
-                if arg == "--output":
-                    out_path = cmd[i + 1].replace(".%(ext)s", ".m4a")
-                    with open(out_path, "wb") as f:
-                        f.write(b"intro_audio")
-                    break
-            proc.returncode = 0
-            proc.stdout = "Success"
-            proc.stderr = ""
+        if "--dump-single-json" in cmd:
+            search_queries.append(cmd[-1])
+            if len(search_queries) == 1:
+                proc.returncode = 1
+                proc.stdout = ""
+                proc.stderr = "Downloading 0 items"
+            else:
+                proc.returncode = 0
+                proc.stdout = json.dumps({
+                    "entries": [{
+                        "id": "intro",
+                        "duration": 30,
+                        "webpage_url": "https://www.youtube.com/watch?v=intro",
+                    }]
+                })
+                proc.stderr = ""
+            return proc
+        for i, arg in enumerate(cmd):
+            if arg == "--output":
+                out_path = cmd[i + 1].replace(".%(ext)s", ".m4a")
+                with open(out_path, "wb") as f:
+                    f.write(b"intro_audio")
+                break
+        proc.returncode = 0
+        proc.stdout = "Success"
+        proc.stderr = ""
         return proc
 
     with patch("subprocess.run", side_effect=side_effect_subprocess):
@@ -217,9 +318,9 @@ def test_punctuation_only_title_retries_with_album_context(mock_env):
         success = run_yt_download("Billie Eilish")
         assert success is True
 
-    assert len(calls) == 2
-    assert "ytsearch1:Billie Eilish - !!!!!!!" in calls[0]
-    assert "ytsearch1:Billie Eilish WHEN WE ALL FALL ASLEEP, WHERE DO WE GO? intro" in calls[1]
+    assert len(search_queries) == 2
+    assert "ytsearch3:Billie Eilish - !!!!!!!" in search_queries[0]
+    assert "ytsearch3:Billie Eilish WHEN WE ALL FALL ASLEEP, WHERE DO WE GO? intro" in search_queries[1]
 
 
 def test_downloader_does_not_hardlink_same_title_different_artist(mock_env):
@@ -248,24 +349,13 @@ def test_downloader_does_not_hardlink_same_title_different_artist(mock_env):
 
     bootstrap_collection("Lana Del Rey", is_playlist=False)
 
-    def side_effect_subprocess(cmd, *args, **kwargs):
-        for i, arg in enumerate(cmd):
-            if arg == "--output":
-                out_path = cmd[i + 1].replace(".%(ext)s", ".m4a")
-                with open(out_path, "wb") as f:
-                    f.write(b"lana_audio")
-                break
-        proc = MagicMock()
-        proc.returncode = 0
-        return proc
-
-    with patch("subprocess.run", side_effect=side_effect_subprocess) as mock_run, \
+    with patch("subprocess.run", side_effect=_mock_search_then_download_side_effect(audio_bytes=b"lana_audio")) as mock_run, \
          patch("music_manager.downloader.resolve_itunes_metadata", return_value=None), \
          patch("music_manager.downloader.embed_m4a_metadata", return_value=(True, str(lana_dir / "The Greatest.m4a"))):
         from music_manager.downloader import run_yt_download
 
         run_yt_download("Lana Del Rey", is_playlist=False)
-        assert mock_run.call_count == 1
+        assert mock_run.call_count == 2
 
     lana_audio = lana_dir / "The Greatest.m4a"
     assert lana_audio.exists()
@@ -358,20 +448,7 @@ def test_playlist_reference_downloads_to_artist_directory(mock_env):
     playlist_dir.mkdir(parents=True, exist_ok=True)
     (playlist_dir / "tracks.txt").write_text("Akon - Lonely\n")
 
-    def side_effect_subprocess(cmd, *args, **kwargs):
-        for i, arg in enumerate(cmd):
-            if arg == "--output":
-                out_path = cmd[i + 1].replace(".%(ext)s", ".m4a")
-                with open(out_path, "wb") as f:
-                    f.write(b"akon_audio")
-                break
-        proc = MagicMock()
-        proc.returncode = 0
-        proc.stdout = "Success"
-        proc.stderr = ""
-        return proc
-
-    with patch("subprocess.run", side_effect=side_effect_subprocess), \
+    with patch("subprocess.run", side_effect=_mock_search_then_download_side_effect()), \
          patch("music_manager.downloader.embed_m4a_metadata", return_value=(True, str(music_dir / "artist" / "Akon" / "Lonely.m4a"))):
         from music_manager.downloader import run_yt_download
         assert run_yt_download("Road Trip", is_playlist=True) is True
@@ -398,26 +475,13 @@ def test_download_single_track_skips_canonical_for_edit_variant_mismatch(mock_en
     # Existing base-version canonical file should not satisfy an explicit edit variant.
     (artist_dir / "Happier Than Ever.m4a").write_bytes(b"base_version")
 
-    def side_effect_subprocess(cmd, *args, **kwargs):
-        for i, arg in enumerate(cmd):
-            if arg == "--output":
-                out_path = cmd[i + 1].replace(".%(ext)s", ".m4a")
-                with open(out_path, "wb") as f:
-                    f.write(b"edit_version")
-                break
-        proc = MagicMock()
-        proc.returncode = 0
-        proc.stdout = "Success"
-        proc.stderr = ""
-        return proc
-
     mismatch_match = {
         "trackName": "Happier Than Ever",
         "artistName": "Billie Eilish",
         "collectionName": "Happier Than Ever",
     }
 
-    with patch("subprocess.run", side_effect=side_effect_subprocess) as mock_run, \
+    with patch("subprocess.run", side_effect=_mock_search_then_download_side_effect()) as mock_run, \
          patch("music_manager.downloader.resolve_itunes_metadata", return_value=mismatch_match):
         from music_manager.downloader import download_single_track
 
@@ -432,7 +496,7 @@ def test_download_single_track_skips_canonical_for_edit_variant_mismatch(mock_en
 
     assert success is True
     assert skipped is False
-    assert mock_run.call_count == 1
+    assert mock_run.call_count == 2
     assert audio_path == str(artist_dir / "Happier Than Ever - Edit.m4a")
 
 
