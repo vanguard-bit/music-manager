@@ -108,7 +108,10 @@ def replace_audio_keep_tags(dest_m4a: str, new_audio_m4a: str) -> None:
     dest = MP4(dest_m4a)
     tags = dest.tags
     tag_snapshot = {k: tags[k] for k in list(tags.keys())} if tags else {}
-    tmp_dir = tempfile.mkdtemp(prefix="mm-audio-")
+    # Stage on the same filesystem as dest so os.replace cannot hit EXDEV
+    # (e.g. /tmp → /mnt/hdd).
+    dest_dir = os.path.dirname(os.path.abspath(dest_m4a)) or "."
+    tmp_dir = tempfile.mkdtemp(prefix=".mm-audio-", dir=dest_dir)
     try:
         staged = os.path.join(tmp_dir, "new.m4a")
         shutil.copy2(new_audio_m4a, staged)
