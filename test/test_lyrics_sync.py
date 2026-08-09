@@ -1,12 +1,40 @@
+import shutil
+import subprocess
+
+import pytest
+from mutagen.mp4 import MP4, MP4Cover
 from unittest.mock import MagicMock, patch
 
 from music_manager.lyrics_sync import (
+    apply_lrc_offset,
     classify_sync,
     format_lrc_timestamp,
     parse_lrc_timestamp,
     pick_lyrics_from_results,
+    probe_audio_duration,
+    replace_audio_keep_tags,
     shift_lrc_content,
 )
+
+
+def _make_silence_m4a(path, seconds=1):
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"anullsrc=r=44100:cl=mono",
+            "-t",
+            str(seconds),
+            "-c:a",
+            "aac",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
 
 
 def test_parse_and_format_roundtrip():
@@ -67,8 +95,38 @@ def test_probe_audio_duration_missing():
 @patch("music_manager.lyrics_sync.os.path.isfile", return_value=True)
 @patch("music_manager.lyrics_sync.MP4")
 def test_probe_audio_duration_mutagen(mock_mp4, _isfile):
-    from music_manager.lyrics_sync import probe_audio_duration
-
     info = MagicMock(length=123.45)
     mock_mp4.return_value = MagicMock(info=info)
     assert probe_audio_duration("/tmp/track.m4a") == 123.45
+
+
+def test_apply_lrc_offset_dry_run_no_write(tmp_path):
+    lrc = tmp_path / "t.lrc"
+    lrc.write_text("[00:05.00] hi\n", encoding="utf-8")
+    m4a = tmp_path / "t.m4a"
+    new = apply_lrc_offset(str(lrc), str(m4a), -2.0, dry_run=True)
+    assert "[00:03.00] hi" in new
+    assert lrc.read_text(encoding="utf-8") == "[00:05.00] hi\n"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_replace_audio_keep_tags(tmp_path):
+    dest = tmp_path / "dest.m4a"
+    src = tmp_path / "src.m4a"
+    _make_silence_m4a(dest, seconds=1)
+    _make_silence_m4a(src, seconds=3)
+
+    cover = MP4Cover(b"\xff\xd8\xff fake jpeg", imageformat=MP4Cover.FORMAT_JPEG)
+    dest_audio = MP4(dest)
+    dest_audio["\xa9nam"] = ["Tagged Title"]
+    dest_audio["covr"] = [cover]
+    dest_audio.save()
+
+    replace_audio_keep_tags(str(dest), str(src))
+
+    result = MP4(dest)
+    assert result.get("\xa9nam") == ["Tagged Title"]
+    assert result.get("covr") is not None
+    dur = probe_audio_duration(str(dest))
+    assert dur is not None
+    assert abs(dur - 3.0) < 0.5

@@ -75,6 +75,56 @@ def shift_lrc_content(content: str, delta_s: float) -> str:
     return "\n".join(out_lines) + ("\n" if content.endswith("\n") else "")
 
 
+def apply_lrc_offset(
+    lrc_path: str,
+    m4a_path: str,
+    delta_s: float,
+    *,
+    backup: bool = False,
+    dry_run: bool = False,
+) -> str:
+    with open(lrc_path, encoding="utf-8") as f:
+        original = f.read()
+    updated = shift_lrc_content(original, delta_s)
+    if dry_run:
+        return updated
+    if backup:
+        bak = lrc_path + ".bak"
+        if not os.path.exists(bak):
+            shutil.copy2(lrc_path, bak)
+    with open(lrc_path, "w", encoding="utf-8") as f:
+        f.write(updated)
+    if os.path.isfile(m4a_path):
+        from music_manager.metadata import embed_lyrics_only
+
+        embed_lyrics_only(m4a_path, updated)
+    return updated
+
+
+def replace_audio_keep_tags(dest_m4a: str, new_audio_m4a: str) -> None:
+    """Replace audio bitstream in dest with new file's audio; keep dest tags."""
+    import tempfile
+
+    dest = MP4(dest_m4a)
+    tags = dest.tags
+    tag_snapshot = {k: tags[k] for k in list(tags.keys())} if tags else {}
+    tmp_dir = tempfile.mkdtemp(prefix="mm-audio-")
+    try:
+        staged = os.path.join(tmp_dir, "new.m4a")
+        shutil.copy2(new_audio_m4a, staged)
+        new_audio = MP4(staged)
+        if new_audio.tags is None:
+            new_audio.add_tags()
+        else:
+            new_audio.tags.clear()
+        for k, v in tag_snapshot.items():
+            new_audio[k] = v
+        new_audio.save()
+        os.replace(staged, dest_m4a)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def pick_lyrics_from_results(
     results: list, target_duration: float | None
 ) -> tuple[str | None, LyricsSource | None]:
