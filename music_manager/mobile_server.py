@@ -3,7 +3,6 @@ import csv
 import json
 import socket
 import subprocess
-import threading
 import logging
 from logging.handlers import RotatingFileHandler
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -523,7 +522,24 @@ def execute_sync_pipeline(
         return False, f"Sync subprocess error: {str(exc)}"
 
 
+def _is_tailscale_cgnat(ip: str) -> bool:
+    if not ip.startswith("100."):
+        return False
+    parts = ip.split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        return 64 <= int(parts[1]) <= 127
+    except ValueError:
+        return False
+
+
+def _is_docker_bridge_interface(ifname: str) -> bool:
+    return ifname.startswith(("docker", "br-", "veth"))
+
+
 def get_network_ips() -> list[str]:
+    """Return user-facing URLs; server binds 0.0.0.0 so all interfaces are reachable."""
     ips = ["127.0.0.1"]
 
     # 1. Get primary local interface IP
@@ -545,21 +561,36 @@ def get_network_ips() -> list[str]:
                 parts = line.split()
                 if len(parts) >= 4 and parts[2] == "inet":
                     ifname = parts[1]
+                    if _is_docker_bridge_interface(ifname):
+                        continue
                     ip = parts[3].split("/")[0]
-                    # Accept eth0, tailscale interfaces, or loopback
-                    if (ifname == "eth0" or ifname.startswith("tailscale") or ifname == "lo") and ip not in ips:
+                    if ip not in ips:
                         ips.append(ip)
     except Exception:
         pass
 
-    # 3. Fallback hostname lookup for Tailscale CGNAT IPs
+    # 3. Explicit Tailscale lookup (works even if interface naming differs)
+    try:
+        proc = subprocess.run(
+            ["tailscale", "ip", "-4"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                ip = line.strip()
+                if ip and ip not in ips:
+                    ips.append(ip)
+    except Exception:
+        pass
+
+    # 4. Fallback hostname lookup for Tailscale CGNAT IPs
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None):
             ip = info[4][0]
-            if ip.startswith("100.") and ip not in ips:
-                parts = ip.split(".")
-                if len(parts) == 4 and 64 <= int(parts[1]) <= 127:
-                    ips.append(ip)
+            if _is_tailscale_cgnat(ip) and ip not in ips:
+                ips.append(ip)
     except Exception:
         pass
 
@@ -569,23 +600,15 @@ def get_network_ips() -> list[str]:
 def start_listeners(port=16969):
     ips = get_network_ips()
     print(f"Starting mobile server on port {port}...")
-
-    def run_server(ip):
-        try:
-            server = ThreadingHTTPServer((ip, port), MobileHTTPHandler)
-            print(f" -> Listening on http://{ip}:{port}/")
-            server.serve_forever()
-        except Exception as exc:
-            print(f"Failed to bind listener on {ip}:{port}: {exc}")
-
-    threads = []
     for ip in ips:
-        t = threading.Thread(target=run_server, args=(ip,), daemon=True)
-        t.start()
-        threads.append(t)
+        print(f" -> Available at http://{ip}:{port}/")
 
     try:
-        while True:
-            threading.Event().wait(3600)
+        server = ThreadingHTTPServer(("0.0.0.0", port), MobileHTTPHandler)
+        print(f" -> Listening on all interfaces (0.0.0.0:{port})")
+        server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down server listeners.")
+        print("\nShutting down server listener.")
+    except Exception as exc:
+        print(f"Failed to bind listener on 0.0.0.0:{port}: {exc}")
+        raise

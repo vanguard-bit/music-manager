@@ -1,6 +1,7 @@
 [Unit]
 Description=Music Manager Mobile Server
-After=network.target navidrome.service
+Wants=network-online.target tailscaled.service
+After=network-online.target tailscaled.service navidrome.service
 PartOf=audiomuse.target
 
 [Service]

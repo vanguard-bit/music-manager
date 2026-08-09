@@ -34,34 +34,41 @@ def test_get_network_ips():
          patch("socket.getaddrinfo") as mock_getaddrinfo, \
          patch("socket.gethostname") as mock_gethostname, \
          patch("subprocess.run") as mock_run:
-        
-        # Mock eth0 IP resolution
+
         mock_instance = MagicMock()
         mock_instance.getsockname.return_value = ("192.168.1.50", 12345)
         mock_socket.return_value = mock_instance
-        
-        # Mock hostname
         mock_gethostname.return_value = "my-test-host"
-        
-        # Mock getaddrinfo to return tailscale and other IPs (fallback)
         mock_getaddrinfo.return_value = [
             (None, None, None, None, ("100.65.10.20", 0)),
             (None, None, None, None, ("127.0.0.1", 0)),
             (None, None, None, None, ("192.168.1.50", 0)),
             (None, None, None, None, ("8.8.8.8", 0)),
         ]
-        
-        # Mock subprocess ip command output
-        mock_run.return_value = MagicMock(
-            returncode=0,
-            stdout="1: lo    inet 127.0.0.1/8 scope host lo\n2: eth0    inet 192.168.1.50/24 brd 192.168.1.255 scope global eth0\n3: tailscale0    inet 100.65.10.20/32 scope global tailscale0"
-        )
-        
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[:2] == ["ip", "-o"]:
+                return MagicMock(
+                    returncode=0,
+                    stdout=(
+                        "1: lo    inet 127.0.0.1/8 scope host lo\n"
+                        "2: eth0    inet 192.168.1.50/24 brd 192.168.1.255 scope global eth0\n"
+                        "3: tailscale0    inet 100.65.10.20/32 scope global tailscale0\n"
+                        "4: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0"
+                    ),
+                )
+            if cmd[:2] == ["tailscale", "ip"]:
+                return MagicMock(returncode=0, stdout="100.65.10.20\n")
+            return MagicMock(returncode=1, stdout="")
+
+        mock_run.side_effect = fake_run
+
         ips = get_network_ips()
         assert "127.0.0.1" in ips
         assert "192.168.1.50" in ips
         assert "100.65.10.20" in ips
         assert "8.8.8.8" not in ips
+        assert "172.17.0.1" not in ips
 
 def test_execute_sync_pipeline_playlist_missing_no_create(tmp_path):
     with patch("music_manager.mobile_server.MUSIC_DIR", str(tmp_path)):

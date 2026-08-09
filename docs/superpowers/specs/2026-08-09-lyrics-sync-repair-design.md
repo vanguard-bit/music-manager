@@ -122,7 +122,7 @@ Defaults: detect + duration-based offset only. `--redownload` and `--asr` are op
 - Extra name: `lyrics-repair` → installs `faster-whisper`.
 - ffmpeg/ffprobe assumed available (already required for yt-dlp workflows).
 - Without the extra: `--asr` exits with an install hint; duration offset and redownload still work.
-- Default Whisper model: `base` (or `small`); override via `MUSIC_MANAGER_WHISPER_MODEL`.
+- Default Whisper model: `base`; override via `MUSIC_MANAGER_WHISPER_MODEL`.
 
 ### Failure behavior
 
