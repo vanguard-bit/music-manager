@@ -430,73 +430,39 @@ def _repair_one_track(
         kind == "wrong_cut" or status == "flagged"
     )
     if needs_redownload:
-        import tempfile
+        if dry_run:
+            status = "redownloaded"
+            notes = "dry_run: would redownload"
+        else:
+            import tempfile
 
-        from music_manager.downloader import download_track_audio
+            from music_manager.downloader import download_track_audio
 
-        fd, temp_path = tempfile.mkstemp(suffix=".m4a", prefix="mm-repair-")
-        os.close(fd)
-        try:
-            ok, err = download_track_audio(
-                artist,
-                title,
-                album,
-                temp_path,
-            )
-            if not ok:
-                return {
-                    "query": query,
-                    "status": "redownload_failed",
-                    "delta": delta,
-                    "notes": err or "download failed",
-                }
+            fd, temp_path = tempfile.mkstemp(suffix=".m4a", prefix="mm-repair-")
+            os.close(fd)
+            try:
+                ok, err = download_track_audio(
+                    artist,
+                    title,
+                    album,
+                    temp_path,
+                )
+                if not ok:
+                    return {
+                        "query": query,
+                        "status": "redownload_failed",
+                        "delta": delta,
+                        "notes": err or "download failed",
+                    }
 
-            if not dry_run:
-                replace_audio_keep_tags(audio_path, temp_path)
-                new_d = probe_audio_duration(audio_path)
+                new_d = probe_audio_duration(temp_path)
                 lyrics_text, lyrics_source = fetch_lyrics(
                     artist,
                     title,
                     album,
                     target_duration=new_d,
                 )
-                if lyrics_text and lyrics_source == "synced":
-                    with open(lrc_path, "w", encoding="utf-8") as handle:
-                        handle.write(lyrics_text)
-                    embed_lyrics_only(audio_path, lyrics_text)
-                    if had_ai_marker:
-                        romanize_outcome = _romanize_one_lrc(
-                            lrc_path,
-                            dry_run=False,
-                            backup=backup,
-                        )
-                        if not romanize_outcome.get("ok"):
-                            return {
-                                "query": query,
-                                "status": "romanize_failed",
-                                "delta": delta,
-                                "notes": romanize_outcome.get("reason"),
-                            }
-                    with open(lrc_path, encoding="utf-8") as handle:
-                        lrc_content = handle.read()
-                    new_ref = resolve_expected_duration(artist, title, album)
-                    kind2, delta2 = compute_offset(
-                        new_d,
-                        new_ref,
-                        lrc_content,
-                        audio_path=audio_path,
-                        use_asr=use_asr,
-                    )
-                    if kind2 == "offset" and delta2 and not dry_run:
-                        apply_lrc_offset(
-                            lrc_path,
-                            audio_path,
-                            delta2,
-                            backup=backup,
-                            dry_run=False,
-                        )
-                        delta = delta2
-                else:
+                if not lyrics_text or lyrics_source != "synced":
                     return {
                         "query": query,
                         "status": "redownload_failed",
@@ -504,10 +470,46 @@ def _repair_one_track(
                         "notes": "no synced lyrics after redownload",
                     }
 
-            status = "redownloaded"
-        finally:
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
+                replace_audio_keep_tags(audio_path, temp_path)
+                with open(lrc_path, "w", encoding="utf-8") as handle:
+                    handle.write(lyrics_text)
+                embed_lyrics_only(audio_path, lyrics_text)
+                if had_ai_marker:
+                    romanize_outcome = _romanize_one_lrc(
+                        lrc_path,
+                        dry_run=False,
+                        backup=backup,
+                    )
+                    if not romanize_outcome.get("ok"):
+                        return {
+                            "query": query,
+                            "status": "romanize_failed",
+                            "delta": delta,
+                            "notes": romanize_outcome.get("reason"),
+                        }
+                with open(lrc_path, encoding="utf-8") as handle:
+                    lrc_content = handle.read()
+                new_ref = resolve_expected_duration(artist, title, album)
+                kind2, delta2 = compute_offset(
+                    new_d,
+                    new_ref,
+                    lrc_content,
+                    audio_path=audio_path,
+                    use_asr=use_asr,
+                )
+                if kind2 == "offset" and delta2:
+                    apply_lrc_offset(
+                        lrc_path,
+                        audio_path,
+                        delta2,
+                        backup=backup,
+                        dry_run=False,
+                    )
+                    delta = delta2
+                status = "redownloaded"
+            finally:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
 
     return {
         "query": query,

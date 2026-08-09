@@ -1,3 +1,4 @@
+import hashlib
 import shutil
 import subprocess
 
@@ -6,6 +7,7 @@ from mutagen.mp4 import MP4, MP4Cover
 from unittest.mock import MagicMock, patch
 
 from music_manager.lyrics_sync import (
+    _repair_one_track,
     apply_lrc_offset,
     classify_sync,
     format_lrc_timestamp,
@@ -195,3 +197,97 @@ def test_repair_collection_lyrics_offset_dry_run_and_apply(tmp_path):
             assert applied["offset"] == 1
             assert applied["results"][0]["status"] == "offset"
             assert "[00:15.00] hello" in lrc.read_text(encoding="utf-8")
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _wrong_cut_repair_fixture(tmp_path):
+    """30s audio vs 180s reference → wrong_cut classification."""
+    test_music_dir = tmp_path / "music"
+    artist_dir = test_music_dir / "artist" / "Test Artist"
+    artist_dir.mkdir(parents=True)
+    m4a = artist_dir / "Song.m4a"
+    lrc = artist_dir / "Song.lrc"
+    _make_silence_m4a(m4a, seconds=30)
+    lrc_text = "[00:05.00] hello\n[00:08.00] world\n"
+    lrc.write_text(lrc_text, encoding="utf-8")
+    track = {
+        "query": "Test Artist - Song",
+        "title": "Song",
+        "album": None,
+        "file_path": str(m4a),
+    }
+    return test_music_dir, artist_dir, m4a, lrc, lrc_text, track
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_repair_wrong_cut_without_redownload_flagged_unchanged(tmp_path):
+    test_music_dir, artist_dir, m4a, lrc, lrc_text, track = _wrong_cut_repair_fixture(
+        tmp_path
+    )
+    audio_hash_before = _file_sha256(m4a)
+
+    with patch(
+        "music_manager.lyrics_sync.resolve_expected_duration", return_value=180.0
+    ):
+        outcome = _repair_one_track(
+            track, str(artist_dir), dry_run=False, redownload=False
+        )
+
+    assert outcome["status"] == "flagged"
+    assert "redownload" in (outcome.get("notes") or "").lower()
+    assert _file_sha256(m4a) == audio_hash_before
+    assert lrc.read_text(encoding="utf-8") == lrc_text
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_repair_redownload_lyrics_fail_preserves_original_audio(tmp_path):
+    test_music_dir, artist_dir, m4a, lrc, lrc_text, track = _wrong_cut_repair_fixture(
+        tmp_path
+    )
+    audio_hash_before = _file_sha256(m4a)
+    duration_before = probe_audio_duration(str(m4a))
+
+    def fake_download(_artist, _title, _album, dest_path):
+        _make_silence_m4a(dest_path, seconds=180)
+        return True, None
+
+    with patch(
+        "music_manager.lyrics_sync.resolve_expected_duration", return_value=180.0
+    ), patch(
+        "music_manager.downloader.download_track_audio", side_effect=fake_download
+    ), patch(
+        "music_manager.metadata.fetch_lyrics", return_value=(None, None)
+    ):
+        outcome = _repair_one_track(
+            track, str(artist_dir), dry_run=False, redownload=True
+        )
+
+    assert outcome["status"] == "redownload_failed"
+    assert _file_sha256(m4a) == audio_hash_before
+    assert probe_audio_duration(str(m4a)) == duration_before
+    assert lrc.read_text(encoding="utf-8") == lrc_text
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_repair_dry_run_redownload_skips_download(tmp_path):
+    test_music_dir, artist_dir, m4a, lrc, lrc_text, track = _wrong_cut_repair_fixture(
+        tmp_path
+    )
+
+    with patch(
+        "music_manager.lyrics_sync.resolve_expected_duration", return_value=180.0
+    ), patch("music_manager.downloader.download_track_audio") as mock_download:
+        outcome = _repair_one_track(
+            track, str(artist_dir), dry_run=True, redownload=True
+        )
+
+    mock_download.assert_not_called()
+    assert outcome["status"] == "redownloaded"
+    assert outcome["notes"] == "dry_run: would redownload"
