@@ -904,6 +904,17 @@ def test_pick_lyrics_empty():
     assert _pick_lyrics_from_results([{"name": "x"}]) == (None, None)
 
 
+@patch("music_manager.metadata._lrclib_search_results")
+def test_fetch_lyrics_picks_closest_duration(mock_search):
+    mock_search.return_value = [
+        {"duration": 240, "syncedLyrics": "[00:01.00] long\n"},
+        {"duration": 180, "syncedLyrics": "[00:01.00] short\n"},
+    ]
+    text, source = fetch_lyrics("Artist", "Song", target_duration=181)
+    assert source == "synced"
+    assert "short" in text
+
+
 def test_fetch_lyrics_structured_then_q_fallback():
     with patch("music_manager.metadata._lrclib_search_results") as mock_search:
         mock_search.side_effect = [

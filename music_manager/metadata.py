@@ -590,6 +590,7 @@ def _embed_tracklist_metadata(m4a_path, artist, title, album=None):
         track_artist,
         canonical_title,
         album_to_use or None,
+        target_duration=_file_duration_seconds(m4a_path),
     )
 
     audio = MP4(m4a_path)
@@ -723,33 +724,34 @@ def _lrclib_search_results(artist, title, album=None):
     return results
 
 
-def _pick_lyrics_from_results(results) -> tuple[str | None, LyricsSource | None]:
-    """
-    Prefer synced LRC over plain text. Scan all results for any syncedLyrics
-    before accepting plainLyrics from an earlier row.
-    """
-    plain_fallback: str | None = None
-    for result in results:
-        synced = result.get("syncedLyrics")
-        if synced:
-            return synced, "synced"
-        plain = result.get("plainLyrics")
-        if plain and plain_fallback is None:
-            plain_fallback = plain
-    if plain_fallback:
-        return plain_fallback, "plain"
-    return None, None
+def _file_duration_seconds(path: str) -> float | None:
+    try:
+        audio = MP4(path)
+        return float(audio.info.length) if audio.info and audio.info.length else None
+    except Exception:
+        return None
+
+
+def _pick_lyrics_from_results(
+    results, target_duration=None
+) -> tuple[str | None, LyricsSource | None]:
+    from music_manager.lyrics_sync import pick_lyrics_from_results
+
+    return pick_lyrics_from_results(results, target_duration)
 
 
 def fetch_lyrics(
-    artist, title, album=None
+    artist, title, album=None, target_duration: float | None = None
 ) -> tuple[str | None, LyricsSource | None]:
     """
     Fetch lyrics from LRCLIB: synced LRC first, else plain unsynced text.
 
     Returns (text, source) where source is 'synced' or 'plain', or (None, None).
     """
-    text, source = _pick_lyrics_from_results(_lrclib_search_results(artist, title, album))
+    text, source = _pick_lyrics_from_results(
+        _lrclib_search_results(artist, title, album),
+        target_duration=target_duration,
+    )
     if text:
         return text, source
 
@@ -764,7 +766,7 @@ def fetch_lyrics(
     if not isinstance(results, list):
         return None, None
 
-    return _pick_lyrics_from_results(results)
+    return _pick_lyrics_from_results(results, target_duration=target_duration)
 
 
 def fetch_synced_lyrics(artist, title, album=None):
@@ -793,6 +795,7 @@ def embed_m4a_metadata(m4a_path, artist, title, album=None):
         match.get("artistName", artist),
         canonical_title,
         album_to_use or None,
+        target_duration=_file_duration_seconds(m4a_path),
     )
 
     audio = MP4(m4a_path)
