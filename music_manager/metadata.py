@@ -578,6 +578,8 @@ def _uniform_collection_artist(m4a_path, artist):
 
 def _embed_tracklist_metadata(m4a_path, artist, title, album=None):
     """Embed tags from tracklist/CSV when iTunes has no catalog entry."""
+    from music_manager.lyrics_sync import probe_audio_duration
+
     if not title or (not artist and not album):
         return False, m4a_path
 
@@ -590,7 +592,7 @@ def _embed_tracklist_metadata(m4a_path, artist, title, album=None):
         track_artist,
         canonical_title,
         album_to_use or None,
-        target_duration=_file_duration_seconds(m4a_path),
+        target_duration=probe_audio_duration(m4a_path),
     )
 
     audio = MP4(m4a_path)
@@ -724,14 +726,6 @@ def _lrclib_search_results(artist, title, album=None):
     return results
 
 
-def _file_duration_seconds(path: str) -> float | None:
-    try:
-        audio = MP4(path)
-        return float(audio.info.length) if audio.info and audio.info.length else None
-    except Exception:
-        return None
-
-
 def _pick_lyrics_from_results(
     results, target_duration=None
 ) -> tuple[str | None, LyricsSource | None]:
@@ -776,6 +770,8 @@ def fetch_synced_lyrics(artist, title, album=None):
 
 
 def embed_m4a_metadata(m4a_path, artist, title, album=None):
+    from music_manager.lyrics_sync import probe_audio_duration
+
     if not os.path.exists(m4a_path):
         return False, m4a_path
 
@@ -795,7 +791,7 @@ def embed_m4a_metadata(m4a_path, artist, title, album=None):
         match.get("artistName", artist),
         canonical_title,
         album_to_use or None,
-        target_duration=_file_duration_seconds(m4a_path),
+        target_duration=probe_audio_duration(m4a_path),
     )
 
     audio = MP4(m4a_path)

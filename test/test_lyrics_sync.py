@@ -1,3 +1,5 @@
+from unittest.mock import MagicMock, patch
+
 from music_manager.lyrics_sync import (
     classify_sync,
     format_lrc_timestamp,
@@ -47,3 +49,26 @@ def test_classify_ok_offset_wrong_cut():
     assert kind == "offset"
     assert delta == 10.0
     assert classify_sync(210.0, 180.0, 30.0, 200.0)[0] == "wrong_cut"
+
+
+def test_itunes_duration_seconds():
+    from music_manager.lyrics_sync import itunes_duration_seconds
+
+    assert itunes_duration_seconds({"trackTimeMillis": 210500}) == 210.5
+    assert itunes_duration_seconds({}) is None
+
+
+def test_probe_audio_duration_missing():
+    from music_manager.lyrics_sync import probe_audio_duration
+
+    assert probe_audio_duration("/nonexistent/x.m4a") is None
+
+
+@patch("music_manager.lyrics_sync.os.path.isfile", return_value=True)
+@patch("music_manager.lyrics_sync.MP4")
+def test_probe_audio_duration_mutagen(mock_mp4, _isfile):
+    from music_manager.lyrics_sync import probe_audio_duration
+
+    info = MagicMock(length=123.45)
+    mock_mp4.return_value = MagicMock(info=info)
+    assert probe_audio_duration("/tmp/track.m4a") == 123.45

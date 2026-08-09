@@ -1,8 +1,13 @@
 """Duration-aware lyrics selection and sync repair helpers."""
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 from typing import Literal
+
+from mutagen.mp4 import MP4
 
 LyricsSource = Literal["synced", "plain"]
 ShiftKind = Literal["ok", "offset", "wrong_cut", "low_confidence", "no_lrc"]
@@ -149,3 +154,74 @@ def first_timed_lyric_text(content: str) -> str | None:
         if text:
             return text
     return None
+
+
+def probe_audio_duration(path: str) -> float | None:
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        audio = MP4(path)
+        if audio.info and getattr(audio.info, "length", None):
+            return float(audio.info.length)
+    except Exception:
+        pass
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return float(proc.stdout.strip())
+    except Exception:
+        return None
+    return None
+
+
+def itunes_duration_seconds(match: dict | None) -> float | None:
+    if not match:
+        return None
+    ms = match.get("trackTimeMillis")
+    try:
+        return float(ms) / 1000.0 if ms is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def resolve_expected_duration(artist, title, album=None) -> float | None:
+    from music_manager.metadata import _lrclib_search_results, resolve_itunes_metadata
+
+    match = None
+    try:
+        match = resolve_itunes_metadata(artist, title, album)
+    except Exception:
+        match = None
+    d = itunes_duration_seconds(match)
+    if d is not None:
+        return d
+    results = _lrclib_search_results(artist, title, album)
+    best = None
+    for r in results:
+        try:
+            rd = float(r["duration"]) if r.get("duration") is not None else None
+        except (TypeError, ValueError):
+            rd = None
+        if rd is not None and (best is None or True):
+            if r.get("syncedLyrics"):
+                return rd
+            if best is None:
+                best = rd
+    return best
