@@ -1,0 +1,151 @@
+"""Duration-aware lyrics selection and sync repair helpers."""
+from __future__ import annotations
+
+import re
+from typing import Literal
+
+LyricsSource = Literal["synced", "plain"]
+ShiftKind = Literal["ok", "offset", "wrong_cut", "low_confidence", "no_lrc"]
+
+OK_THRESHOLD_S = 5.0
+OFFSET_MAX_S = 12.0
+YT_DURATION_TOLERANCE_S = 8.0
+
+_TS_RE = re.compile(
+    r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]"
+)
+_LINE_RE = re.compile(
+    r"^((?:\[\d{1,2}:\d{2}(?:\.\d{1,3})?\])+)\s*(.*)$"
+)
+
+
+def parse_lrc_timestamp(ts: str) -> float | None:
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?", ts.strip())
+    if not m:
+        return None
+    mins, secs, frac = int(m.group(1)), int(m.group(2)), m.group(3) or "0"
+    frac = frac.ljust(3, "0")[:3]
+    return mins * 60 + secs + int(frac) / 1000.0
+
+
+def format_lrc_timestamp(seconds: float) -> str:
+    if seconds < 0:
+        seconds = 0.0
+    mins = int(seconds // 60)
+    rem = seconds - mins * 60
+    whole = int(rem)
+    hundredths = int(round((rem - whole) * 100))
+    if hundredths == 100:
+        whole += 1
+        hundredths = 0
+    if whole == 60:
+        mins += 1
+        whole = 0
+    return f"{mins:02d}:{whole:02d}.{hundredths:02d}"
+
+
+def shift_lrc_content(content: str, delta_s: float) -> str:
+    out_lines: list[str] = []
+    for line in content.splitlines():
+        m = _LINE_RE.match(line)
+        if not m:
+            out_lines.append(line)
+            continue
+        stamps, text = m.group(1), m.group(2)
+        new_stamps: list[str] = []
+        drop = False
+        for sm in _TS_RE.finditer(stamps):
+            raw = sm.group(0)[1:-1]
+            t = parse_lrc_timestamp(raw)
+            if t is None:
+                continue
+            nt = t + delta_s
+            if nt < 0:
+                drop = True
+                break
+            new_stamps.append(f"[{format_lrc_timestamp(nt)}]")
+        if drop or not new_stamps:
+            continue
+        out_lines.append("".join(new_stamps) + (f" {text}" if text else ""))
+    return "\n".join(out_lines) + ("\n" if content.endswith("\n") else "")
+
+
+def pick_lyrics_from_results(
+    results: list, target_duration: float | None
+) -> tuple[str | None, LyricsSource | None]:
+    if not results:
+        return None, None
+    synced_rows = [r for r in results if r.get("syncedLyrics")]
+    if target_duration is not None and synced_rows:
+        with_dur = []
+        without_dur = []
+        for r in synced_rows:
+            d = r.get("duration")
+            try:
+                d_f = float(d) if d is not None else None
+            except (TypeError, ValueError):
+                d_f = None
+            if d_f is not None:
+                with_dur.append((abs(d_f - target_duration), r))
+            else:
+                without_dur.append(r)
+        if with_dur:
+            with_dur.sort(key=lambda x: x[0])
+            return with_dur[0][1]["syncedLyrics"], "synced"
+        return synced_rows[0]["syncedLyrics"], "synced"
+    plain_fallback = None
+    for r in results:
+        if r.get("syncedLyrics"):
+            return r["syncedLyrics"], "synced"
+        if r.get("plainLyrics") and plain_fallback is None:
+            plain_fallback = r["plainLyrics"]
+    if plain_fallback:
+        return plain_fallback, "plain"
+    return None, None
+
+
+def classify_sync(
+    file_duration: float | None,
+    reference_duration: float | None,
+    first_lrc_s: float | None,
+    last_lrc_s: float | None,
+) -> tuple[ShiftKind, float | None]:
+    if file_duration is None:
+        return "low_confidence", None
+    if reference_duration is None:
+        # Heuristic from LRC span only
+        if first_lrc_s is None:
+            return "no_lrc", None
+        if first_lrc_s > OK_THRESHOLD_S and last_lrc_s and last_lrc_s < file_duration + OK_THRESHOLD_S:
+            return "low_confidence", None
+        return "low_confidence", None
+    delta = file_duration - reference_duration
+    ad = abs(delta)
+    if ad <= OK_THRESHOLD_S:
+        return "ok", 0.0
+    if ad <= OFFSET_MAX_S:
+        return "offset", delta
+    return "wrong_cut", delta
+
+
+def lrc_time_bounds(content: str) -> tuple[float | None, float | None]:
+    times: list[float] = []
+    for sm in _TS_RE.finditer(content):
+        raw = sm.group(0)[1:-1]
+        t = parse_lrc_timestamp(raw)
+        if t is not None:
+            times.append(t)
+    if not times:
+        return None, None
+    return min(times), max(times)
+
+
+def first_timed_lyric_text(content: str) -> str | None:
+    for line in content.splitlines():
+        m = _LINE_RE.match(line)
+        if not m:
+            continue
+        text = (m.group(2) or "").strip()
+        if text:
+            return text
+    return None
