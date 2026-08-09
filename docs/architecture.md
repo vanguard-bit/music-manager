@@ -12,7 +12,9 @@ music_manager/
 ├── config.py             paths and credentials (MUSIC_DIR, DB_PATH, COOKIES_PATH)
 ├── database.py           SQLite schema, CRUD, bootstrap/sync/re-embed/repair/export
 ├── metadata.py           iTunes API, LRCLIB lyrics, Mutagen embedding
-├── downloader.py         yt-dlp runner, reference-only playlist dedup, concurrent queue
+├── lyrics_sync.py        duration probing, LRCLIB duration pick, sync classify/shift, collection repair
+├── lyrics_sync_asr.py    optional faster-whisper first-line alignment (`lyrics-repair` extra)
+├── downloader.py         yt-dlp runner, reference-only playlist dedup, duration-filtered YT pick, concurrent queue
 ├── cli.py                argparse frontend (all subcommands except TUI)
 ├── tui.py                Rich interactive TUI (via main.py tui only)
 ├── playlist_contract.py  TrackEntry shape + write_spotify_csv() (stable contract)

@@ -15,6 +15,7 @@ Install the CLI with `pip install -e .` (or `uv sync`), then run `music-manager 
 | `remove` | Remove DB rows; files untouched |
 | `delete` | Remove DB rows and delete files |
 | `repair-paths` | Rename files to canonical iTunes titles |
+| `repair-lyrics` | Detect and fix lyrics sync drift (offset; optional redownload / ASR) |
 | `re-embed` | Re-tag existing files (no yt-dlp) |
 | `romanize-lrc` | Romanize `.lrc` for one collection (rules or AI) |
 | `romanize-embed` | Library-wide AI romanize + lyrics-only M4A embed |
@@ -391,6 +392,62 @@ music-manager romanize-embed --dry-run
 music-manager romanize-embed --limit 5 --backup
 music-manager romanize-embed --backup --workers 2
 music-manager romanize-embed --workers 1 --min-indic-percent 25   # gentler on free tier
+```
+
+---
+
+## `repair-lyrics` — Detect and fix lyrics sync drift
+
+Compares each **completed** track’s audio length to an iTunes/LRCLIB reference duration and repairs synced `.lrc` sidecars when drift is detected. **Default:** offset-only (shift timestamps); does not re-download unless `--redownload`.
+
+```
+music-manager repair-lyrics <name> [-p] (--all | --track TITLE [TITLE …])
+    [--dry-run] [--redownload] [--asr] [--backup] [--threads N]
+```
+
+Exactly one of `--all` or `--track` is required.
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `name` | required | Artist or playlist name |
+| `-p`, `--playlist` | off | Target a playlist instead of an artist |
+| `--all` | — | Repair all completed tracks in the collection |
+| `--track TITLE …` | — | Repair tracks whose title or query contains any `TITLE` (case-insensitive). Pass multiple titles for a batch. |
+| `--dry-run` | off | Report drift and planned actions without writing |
+| `--redownload` | off | Re-download audio when wrong-cut drift (>12 s) is detected; re-fetch LRCLIB synced lyrics; keep existing tags/artwork |
+| `--asr` | off | Use local Whisper (`faster-whisper`) for low-confidence first-line alignment |
+| `--backup` | off | Write `.lrc.bak` before first overwrite per file |
+| `--threads N` | `3` | Concurrent repair workers (`1` = sequential) |
+
+**Classification (see [metadata-and-lyrics.md](metadata-and-lyrics.md)):**
+
+| Drift | Action (default) | With `--redownload` |
+|-------|------------------|---------------------|
+| ≤ 5 s | OK, no change | — |
+| 5–12 s | Shift LRC timestamps + re-embed lyrics tag | — |
+| > 12 s | Flagged (`needs --redownload`) | Duration-filtered yt-dlp + new synced LRC |
+
+**ASR:** requires `pip install -e ".[lyrics-repair]"`. If `--asr` is set and `faster-whisper` is missing, the command exits immediately with an install hint. Optional env: `MUSIC_MANAGER_WHISPER_MODEL` (default `base`).
+
+**Output:** Rich table (Track, Status, Delta, Notes) plus summary counts: `ok`, `offset`, `redownloaded`, `flagged`, `redownload_failed`, `romanize_failed`, `skipped_no_lrc`.
+
+**Exit codes:** `0` on success (including flagged tracks); `1` if the collection is missing or `--asr` without the optional extra.
+
+**Examples:**
+
+```bash
+# Preview an entire artist library
+music-manager repair-lyrics "Pritam" --all --dry-run
+
+# Fix offset drift on one track
+music-manager repair-lyrics "Pritam" --track "Channa Mereya" --backup
+
+# Wrong-cut repair with audio redownload
+music-manager repair-lyrics "Pritam" --all --redownload --backup --threads 1
+
+# Low-confidence alignment via Whisper
+pip install -e ".[lyrics-repair]"
+music-manager repair-lyrics "Pritam" --track "Kesariya" --asr --backup
 ```
 
 ---

@@ -16,6 +16,7 @@ A local music library tool that downloads tracks from YouTube, embeds iTunes met
 - **Duplicate prevention + canonical reuse** — checks the SQLite DB and filesystem before starting any download; never re-downloads a completed track. Reuse checks run on full `Artist - Title` query and may reuse a canonical file whose filename differs slightly from the requested query title.
 - **Punctuation-title fallback search** — when a title is punctuation-only (for example `!!!!!!!`) and the first YouTube search returns zero items, downloader retries once with album context (`<artist> <album> intro`) to improve hit rate.
 - **Repair paths** — rename files to canonical iTunes titles and fix DB `file_path` values after embedding.
+- **Repair lyrics sync** — `repair-lyrics` detects duration drift on synced `.lrc` files and shifts timestamps (default); optional `--redownload` for wrong-cut fixes and `--asr` (Whisper via `.[lyrics-repair]`) for low-confidence alignment. See [docs/metadata-and-lyrics.md](docs/metadata-and-lyrics.md).
 - **Concurrent downloads** — configurable thread pool for parallel yt-dlp execution.
 - **Rich CLI** — coloured tables, progress output, and clear error messages.
 - **Interactive TUI** — browse artists/playlists, inspect track lists, and trigger syncs from the terminal.
@@ -40,6 +41,7 @@ pip install -e ".[dev]"
 pip install -e ".[dev]"                  # core + tests
 pip install -e ".[spotify-browser]"      # add pull-playlist deps (pyotp, requests)
 pip install -e ".[romanize-ai]"          # AI romanize + romanize-embed (google-genai)
+pip install -e ".[lyrics-repair]"        # optional Whisper ASR for repair-lyrics --asr
 ```
 
 With an editable install, `.venv/bin/music-manager` always runs the current source tree — no reinstall after code edits (reinstall only when `pyproject.toml` dependencies or entry points change).
