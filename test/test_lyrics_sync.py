@@ -130,3 +130,68 @@ def test_replace_audio_keep_tags(tmp_path):
     dur = probe_audio_duration(str(dest))
     assert dur is not None
     assert abs(dur - 3.0) < 0.5
+
+
+def _patch_repair_db(tmp_path):
+    test_music_dir = tmp_path / "music"
+    test_db_path = test_music_dir / "music_manager.db"
+    return (
+        test_music_dir,
+        patch("music_manager.database.MUSIC_DIR", str(test_music_dir)),
+        patch("music_manager.database.DB_PATH", str(test_db_path)),
+        patch("music_manager.config.MUSIC_DIR", str(test_music_dir)),
+        patch("music_manager.config.DB_PATH", str(test_db_path)),
+    )
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_repair_collection_lyrics_offset_dry_run_and_apply(tmp_path):
+    patches = _patch_repair_db(tmp_path)
+    test_music_dir = patches[0]
+
+    with patches[1], patches[2], patches[3], patches[4]:
+        from music_manager.database import (
+            get_db_connection,
+            get_or_create_artist,
+            init_db,
+            upsert_track,
+        )
+        from music_manager.lyrics_sync import repair_collection_lyrics
+
+        init_db()
+        artist_dir = test_music_dir / "artist" / "Test Artist"
+        artist_dir.mkdir(parents=True)
+        m4a = artist_dir / "Song.m4a"
+        lrc = artist_dir / "Song.lrc"
+        _make_silence_m4a(m4a, seconds=10)
+        lrc.write_text("[00:05.00] hello\n[00:08.00] world\n", encoding="utf-8")
+
+        with get_db_connection() as conn:
+            with conn:
+                artist_id = get_or_create_artist(conn, "Test Artist")
+                upsert_track(
+                    conn,
+                    artist_id,
+                    None,
+                    "Test Artist - Song",
+                    "Song",
+                    "completed",
+                    str(m4a),
+                )
+
+        file_d = probe_audio_duration(str(m4a))
+        assert file_d is not None
+
+        with patch(
+            "music_manager.lyrics_sync.resolve_expected_duration",
+            return_value=file_d - 10,
+        ):
+            dry = repair_collection_lyrics("Test Artist", dry_run=True)
+            assert dry["offset"] == 1
+            assert dry["results"][0]["status"] == "offset"
+            assert lrc.read_text(encoding="utf-8") == "[00:05.00] hello\n[00:08.00] world\n"
+
+            applied = repair_collection_lyrics("Test Artist", dry_run=False)
+            assert applied["offset"] == 1
+            assert applied["results"][0]["status"] == "offset"
+            assert "[00:15.00] hello" in lrc.read_text(encoding="utf-8")

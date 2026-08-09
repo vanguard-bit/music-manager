@@ -378,6 +378,106 @@ def download_single_track(track_query, artist_dir, cookies_from_browser=None, au
         return False, None, False
 
 
+def download_track_audio(
+    artist,
+    title,
+    album=None,
+    dest_path=None,
+    cookies_from_browser=None,
+    audio_format="m4a",
+):
+    """Download audio to an explicit destination path using duration-filtered search.
+
+    Returns (success, error_message).
+    """
+    if not dest_path:
+        return False, "dest_path required"
+
+    dest_dir = os.path.dirname(os.path.abspath(dest_path))
+    os.makedirs(dest_dir, exist_ok=True)
+    output_stem = os.path.splitext(os.path.basename(dest_path))[0]
+    expected_path = os.path.join(dest_dir, f"{output_stem}.{audio_format}")
+
+    ytdlp_bin = os.path.join(PROJECT_ROOT, "env", "bin", "yt-dlp")
+    if not os.path.exists(ytdlp_bin):
+        ytdlp_bin = shutil.which("yt-dlp") or "yt-dlp"
+
+    lookup_artist = primary_artist(artist)
+    if lookup_artist and title:
+        search_query = f"{lookup_artist} - {title}"
+    else:
+        search_query = f"{artist} - {title}".strip(" -")
+
+    expected_duration = resolve_expected_duration(lookup_artist, title, album)
+
+    def _build_download_cmd(target):
+        return [
+            ytdlp_bin,
+            "--js-runtimes",
+            "node",
+            "--remote-components",
+            "ejs:github",
+            "--extract-audio",
+            "--audio-format",
+            audio_format,
+            "--no-embed-thumbnail",
+            "--no-embed-metadata",
+            "--no-write-thumbnail",
+            "--force-overwrites",
+            "--output",
+            f"{dest_dir}/{output_stem}.%(ext)s",
+            target,
+        ]
+
+    def _run_download(target):
+        cmd = _build_download_cmd(target)
+        _append_ytdlp_cookies(cmd, cookies_from_browser)
+        return subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def _attempt_query(query):
+        entries = _yt_search_entries(ytdlp_bin, query, cookies_from_browser)
+        picked, note = _pick_youtube_entry(entries, expected_duration)
+        if picked is None:
+            return None, note or "no search results"
+        target = picked.get("webpage_url") or picked.get("url")
+        if not target and picked.get("id"):
+            target = f"https://www.youtube.com/watch?v={picked['id']}"
+        if not target:
+            return None, "no usable URL in search result"
+        return _run_download(target), note
+
+    try:
+        process, err_note = _attempt_query(search_query) or (None, "search failed")
+        if process and process.returncode == 0 and os.path.exists(expected_path):
+            if os.path.abspath(expected_path) != os.path.abspath(dest_path):
+                os.replace(expected_path, dest_path)
+            return True, None
+
+        punctuation_only_title = bool(title) and not re.search(r"[a-zA-Z0-9]", title)
+        if punctuation_only_title and album and lookup_artist:
+            fallback_query = f"{lookup_artist} {album} intro".strip()
+            process, err_note = _attempt_query(fallback_query) or (None, err_note)
+            if process and process.returncode == 0 and os.path.exists(expected_path):
+                if os.path.abspath(expected_path) != os.path.abspath(dest_path):
+                    os.replace(expected_path, dest_path)
+                return True, None
+
+        err_msg = ""
+        if process:
+            err_msg = (process.stderr or process.stdout or "").strip()
+        last_lines = "\n".join(
+            [line.strip() for line in err_msg.split("\n") if line.strip()][-3:]
+        )
+        return False, last_lines or err_note or "download failed"
+    except Exception as exc:
+        return False, str(exc)
+
+
 def embed_track_task(track_id, audio_path, artist, title, album=None):
     """Embedded task runner for embedding metadata in a track."""
     try:

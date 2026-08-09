@@ -302,3 +302,323 @@ def resolve_expected_duration(artist, title, album=None) -> float | None:
             if best is None:
                 best = rd
     return best
+
+
+def _lrc_has_timestamps(content: str) -> bool:
+    first, _ = lrc_time_bounds(content)
+    return first is not None
+
+
+def _empty_repair_summary() -> dict:
+    return {
+        "results": [],
+        "ok": 0,
+        "offset": 0,
+        "redownloaded": 0,
+        "flagged": 0,
+        "redownload_failed": 0,
+        "romanize_failed": 0,
+        "skipped_no_lrc": 0,
+        "selected": 0,
+    }
+
+
+def _repair_one_track(
+    track,
+    collection_dir: str,
+    *,
+    dry_run: bool = False,
+    redownload: bool = False,
+    use_asr: bool = False,
+    backup: bool = False,
+) -> dict:
+    from music_manager.database import (
+        _resolve_sidecar_lrc_path,
+        _resolve_source_audio_path,
+        _romanize_one_lrc,
+    )
+    from music_manager.metadata import embed_lyrics_only, fetch_lyrics, parse_track_query
+
+    query = track["query"]
+    title = track["title"]
+    album = track["album"]
+    file_path = track["file_path"]
+    artist, parsed_title = parse_track_query(query)
+    title = title or parsed_title
+
+    audio_path = _resolve_source_audio_path(collection_dir, file_path, query, title)
+    if not audio_path:
+        return {
+            "query": query,
+            "status": "flagged",
+            "delta": None,
+            "notes": "audio file not found",
+        }
+
+    lrc_path = _resolve_sidecar_lrc_path(collection_dir, file_path, query, title)
+    if not lrc_path:
+        return {
+            "query": query,
+            "status": "skipped_no_lrc",
+            "delta": None,
+            "notes": "no sidecar .lrc",
+        }
+
+    try:
+        with open(lrc_path, encoding="utf-8") as handle:
+            lrc_content = handle.read()
+    except OSError as exc:
+        return {
+            "query": query,
+            "status": "flagged",
+            "delta": None,
+            "notes": str(exc),
+        }
+
+    if not _lrc_has_timestamps(lrc_content):
+        return {
+            "query": query,
+            "status": "skipped_no_lrc",
+            "delta": None,
+            "notes": "no timed lyrics",
+        }
+
+    had_ai_marker = False
+    try:
+        from music_manager.lyrics_romanize import has_ai_romanization_marker
+
+        had_ai_marker = has_ai_romanization_marker(lrc_content)
+    except Exception:
+        had_ai_marker = False
+
+    file_d = probe_audio_duration(audio_path)
+    ref = resolve_expected_duration(artist, title, album)
+    kind, delta = compute_offset(
+        file_d,
+        ref,
+        lrc_content,
+        audio_path=audio_path,
+        use_asr=use_asr,
+    )
+
+    notes: str | None = None
+    status: str
+
+    if kind == "ok":
+        status = "ok"
+    elif kind == "wrong_cut" and not redownload:
+        status = "flagged"
+        notes = "needs --redownload"
+    elif kind == "offset" and delta:
+        if not dry_run:
+            apply_lrc_offset(
+                lrc_path,
+                audio_path,
+                delta,
+                backup=backup,
+                dry_run=False,
+            )
+        status = "offset"
+    elif kind == "low_confidence":
+        status = "flagged"
+        notes = "low confidence sync"
+    else:
+        status = "flagged"
+        notes = kind
+
+    needs_redownload = redownload and (
+        kind == "wrong_cut" or status == "flagged"
+    )
+    if needs_redownload:
+        import tempfile
+
+        from music_manager.downloader import download_track_audio
+
+        fd, temp_path = tempfile.mkstemp(suffix=".m4a", prefix="mm-repair-")
+        os.close(fd)
+        try:
+            ok, err = download_track_audio(
+                artist,
+                title,
+                album,
+                temp_path,
+            )
+            if not ok:
+                return {
+                    "query": query,
+                    "status": "redownload_failed",
+                    "delta": delta,
+                    "notes": err or "download failed",
+                }
+
+            if not dry_run:
+                replace_audio_keep_tags(audio_path, temp_path)
+                new_d = probe_audio_duration(audio_path)
+                lyrics_text, lyrics_source = fetch_lyrics(
+                    artist,
+                    title,
+                    album,
+                    target_duration=new_d,
+                )
+                if lyrics_text and lyrics_source == "synced":
+                    with open(lrc_path, "w", encoding="utf-8") as handle:
+                        handle.write(lyrics_text)
+                    embed_lyrics_only(audio_path, lyrics_text)
+                    if had_ai_marker:
+                        romanize_outcome = _romanize_one_lrc(
+                            lrc_path,
+                            dry_run=False,
+                            backup=backup,
+                        )
+                        if not romanize_outcome.get("ok"):
+                            return {
+                                "query": query,
+                                "status": "romanize_failed",
+                                "delta": delta,
+                                "notes": romanize_outcome.get("reason"),
+                            }
+                    with open(lrc_path, encoding="utf-8") as handle:
+                        lrc_content = handle.read()
+                    new_ref = resolve_expected_duration(artist, title, album)
+                    kind2, delta2 = compute_offset(
+                        new_d,
+                        new_ref,
+                        lrc_content,
+                        audio_path=audio_path,
+                        use_asr=use_asr,
+                    )
+                    if kind2 == "offset" and delta2 and not dry_run:
+                        apply_lrc_offset(
+                            lrc_path,
+                            audio_path,
+                            delta2,
+                            backup=backup,
+                            dry_run=False,
+                        )
+                        delta = delta2
+                else:
+                    return {
+                        "query": query,
+                        "status": "redownload_failed",
+                        "delta": delta,
+                        "notes": "no synced lyrics after redownload",
+                    }
+
+            status = "redownloaded"
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+    return {
+        "query": query,
+        "status": status,
+        "delta": delta,
+        "notes": notes,
+    }
+
+
+def repair_collection_lyrics(
+    name: str,
+    *,
+    is_playlist: bool = False,
+    track_fragments: list[str] | None = None,
+    dry_run: bool = False,
+    redownload: bool = False,
+    use_asr: bool = False,
+    backup: bool = False,
+    threads: int = 1,
+    progress_callback=None,
+) -> dict:
+    """Scan a collection and repair lyrics sync (offset / optional redownload)."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import threading
+
+    from music_manager.database import (
+        _tracks_match_selection,
+        get_collection_dir,
+        get_db_connection,
+        init_db,
+    )
+
+    def _report(current, total, query, event):
+        if progress_callback:
+            progress_callback(current, total, query, event)
+
+    init_db()
+    collection_dir = get_collection_dir(name, is_playlist=is_playlist)
+    if not os.path.isdir(collection_dir):
+        raise FileNotFoundError(f"Collection directory not found: {collection_dir}")
+
+    results = _empty_repair_summary()
+
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id FROM artists WHERE name = ? AND is_playlist = ?",
+            (name, 1 if is_playlist else 0),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise LookupError(f"Collection '{name}' not found in the database.")
+
+        cursor.execute(
+            "SELECT id, query, title, album, file_path, status FROM tracks WHERE artist_id = ?",
+            (row["id"],),
+        )
+        tracks = cursor.fetchall()
+
+    def _eligible(track):
+        if track["status"] != "completed" or not track["file_path"]:
+            return False
+        if track_fragments:
+            return _tracks_match_selection(track, track_fragments)
+        return True
+
+    selected = [track for track in tracks if _eligible(track)]
+    results["selected"] = len(selected)
+    total = len(selected)
+    _report(0, total, "", "init")
+
+    def _record(outcome):
+        results["results"].append(outcome)
+        status = outcome["status"]
+        if status in results:
+            results[status] += 1
+
+    workers = max(1, threads)
+    use_parallel = workers > 1 and not dry_run and total > 1
+
+    repair_kwargs = {
+        "dry_run": dry_run,
+        "redownload": redownload,
+        "use_asr": use_asr,
+        "backup": backup,
+    }
+
+    if not use_parallel:
+        for index, track in enumerate(selected, 1):
+            _report(index, total, track["query"], "start")
+            outcome = _repair_one_track(track, collection_dir, **repair_kwargs)
+            _record(outcome)
+            _report(index, total, outcome["query"], outcome["status"])
+        return results
+
+    progress_lock = threading.Lock()
+    completed = 0
+
+    def _handle(outcome):
+        nonlocal completed
+        with progress_lock:
+            completed += 1
+            _record(outcome)
+            _report(completed, total, outcome["query"], outcome["status"])
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(_repair_one_track, track, collection_dir, **repair_kwargs)
+            for track in selected
+        ]
+        for future in as_completed(futures):
+            _handle(future.result())
+
+    return results
