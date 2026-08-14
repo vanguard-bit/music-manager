@@ -2,6 +2,8 @@
 
 A local music library tool that downloads tracks from YouTube, embeds iTunes metadata, fetches lyrics from LRCLIB (synced `.lrc` when available, plain text in the M4A otherwise), and keeps everything organised in a SQLite database.
 
+Part of a self-hosted stack with **[Navidrome](https://www.navidrome.org)** (Subsonic server) and **[Symfonium](https://symfonium.app)** (Android player). See **[docs/homelab-stack.md](docs/homelab-stack.md)** for the full architecture, network access, and day-to-day workflows across all three.
+
 ---
 
 ## Features
@@ -150,6 +152,7 @@ music-manager pull-playlist "Chill Hits" --url "https://open.spotify.com/playlis
 
 | Document | Contents |
 |----------|---------|
+| [docs/homelab-stack.md](docs/homelab-stack.md) | Navidrome + Symfonium + music-manager stack overview |
 | [docs/workflow.md](docs/workflow.md) | Full step-by-step usage guide |
 | [docs/cli-reference.md](docs/cli-reference.md) | All commands, flags, and examples |
 | [docs/architecture.md](docs/architecture.md) | Module design and data flow |
